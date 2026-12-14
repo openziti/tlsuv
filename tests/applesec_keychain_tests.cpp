@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The applesec backend keeps a context's client identity in a temporary file keychain.
-// Network.framework releases the identity (and with it the keychain items) on its own
-// queue, after the engine and even the context are gone, so the keychain's lifetime has
-// to be kept apart from the context's: a Security.framework keychain item that is released
-// late reopens its database by *path*. Built only for the applesec backend.
+// The applesec backend keeps a context's client identity in a temporary file keychain that
+// lives as long as the context and the engines that use the identity. Network.framework
+// releases the identity (and with it the keychain items) on its own queue, seconds after the
+// engine is gone, and a Security.framework keychain item released that late reopens its
+// database by *path*: the path must never name a newer keychain. Built only for the applesec
+// backend.
 
 #include <catch2/catch_all.hpp>
 
@@ -95,9 +96,8 @@ TEST_CASE("applesec: a temporary keychain path is never reused", "[engine][apple
 
 TEST_CASE("applesec: the keychain outlives the context while an engine uses its identity",
           "[engine][applesec][keychain]") {
-    // engine_free() hands the engine's identity to Network.framework to release on its own queue,
-    // some time later. Freeing the context while the engine is alive is the deterministic form of
-    // that: the keychain behind the identity must not be deleted until the engine is gone.
+    // An engine can outlive its context and still needs the key in the context's keychain to
+    // sign: the keychain must not be deleted until the engine is gone.
     auto before = keychain_files();
     auto srv = std::make_unique<tls_ctx_holder>(nullptr);
     srv->set_identity();
@@ -125,7 +125,8 @@ TEST_CASE("applesec: the keychain outlives the context while an engine uses its 
         check_transfer(clt_eng, srv_eng, "hello server");
     } // the engines are freed here
 
-    // ... and once they are, the keychain goes (Network.framework may take a moment to let go)
+    // ... and once they are, the keychain goes (an engine is deallocated after Network.framework's
+    // last callback, a moment after engine_free())
     for (int i = 0; i < 100 && keychain_files().count(keychain) != 0; i++) {
         usleep(50 * 1000);
     }
@@ -143,8 +144,8 @@ static void touch(const std::string &path) {
 }
 
 TEST_CASE("applesec: keychains left behind by dead processes are removed", "[engine][applesec][keychain]") {
-    // A process that exits while an engine is still releasing its identity cannot delete the
-    // keychain (the engine's reference is the last one), nor can one that crashed. The next
+    // A process that exits before its last engine is deallocated never deletes the keychain
+    // (the engine's reference is the last one), nor does one that crashed. The next
     // keychain created sweeps those of processes that are gone, and only those.
     const char *tmp = getenv("TMPDIR");
     std::string dir = tmp ? tmp : "/tmp/";
@@ -213,6 +214,34 @@ TEST_CASE("applesec: contexts and engines freed back to back", "[applesec][keych
             t->attach(clt_eng, srv_eng);
             REQUIRE(do_handshake(clt_eng, srv_eng));
             check_transfer(clt_eng, srv_eng, "hello server");
+        }
+    }
+}
+
+// Hidden, like the one above. The other order: the contexts go first, so the server engine
+// drops the last keychain reference, and the keychain must outlive everything the engine
+// frees that still holds the identity (its protocol parameters do).
+TEST_CASE("applesec: contexts freed before engines, back to back", "[applesec][keychain][.stress]") {
+    const char *env = getenv("TLSUV_STRESS_ITERATIONS");
+    int iterations = env ? atoi(env) : 100;
+
+    for (int i = 0; i < iterations; i++) {
+        INFO("iteration " << i);
+        auto srv = std::make_unique<tls_ctx_holder>(nullptr);
+        srv->set_identity();
+        auto clt = std::make_unique<tls_ctx_holder>(test_ca);
+        {
+            engine_holder srv_eng(srv->tls->new_server_engine(srv->tls));
+            engine_holder clt_eng(clt->tls->new_engine(clt->tls, test_host));
+            REQUIRE(srv_eng.e != nullptr);
+            REQUIRE(clt_eng.e != nullptr);
+
+            auto t = make_mem();
+            t->attach(clt_eng, srv_eng);
+            REQUIRE(do_handshake(clt_eng, srv_eng));
+            check_transfer(clt_eng, srv_eng, "hello server");
+            srv.reset(); // the engines now hold the last keychain references
+            clt.reset();
         }
     }
 }

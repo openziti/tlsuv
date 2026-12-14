@@ -1343,8 +1343,8 @@ static unsigned next_keychain_seq(void) {
     return atomic_fetch_add(&seq, 1);
 }
 
-// A process that exits while an engine is still releasing its identity cannot delete the
-// keychain (the engine's reference is the last one), and neither can one that crashed.
+// A process that exits before its last engine is deallocated (on the engine's queue, after
+// Network.framework's last callback) never deletes the keychain, and neither does one that crashed.
 // Remove the keychains of processes that are gone; those of running ones are left alone.
 static void sweep_dead_keychains(const char* dir) {
     DIR* d = opendir(dir);

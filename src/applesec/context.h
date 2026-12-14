@@ -33,10 +33,12 @@
 #if APPLESEC_FILE_KEYCHAIN
 // The temporary file keychain behind a context's client identity, reference counted: the
 // context and every engine that took its identity hold a reference, and the last one deletes
-// the keychain. Network.framework releases an engine's identity on its own queue, after
-// the engine and even the context are gone, and releasing a keychain item reopens the
-// keychain's database: deleting the keychain with the context would pull it out from under
-// that release (a NULL dereference in Security's DbImpl::open()).
+// the keychain, so an engine that outlives its context can still sign with the key.
+// Network.framework holds its own reference to an engine's identity for seconds after the
+// engine is gone (about 10 s on macOS 27) and releases it on its own queue, after the keychain
+// is deleted. Releasing a keychain item reopens its database by path: a deleted path has
+// not crashed in stress tests, a path a newer keychain has taken over crashes Security
+// (DbImpl::open()), so a path is never reused (see next_keychain_seq()).
 struct applesec_keychain {
     _Atomic int refs;
     SecKeychainRef kc;

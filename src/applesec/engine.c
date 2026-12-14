@@ -196,8 +196,8 @@ struct applesec_engine_s {
     CFTypeRef ca;
     sec_identity_t identity;
 #if APPLESEC_FILE_KEYCHAIN
-    // the file keychain behind `identity`: Network.framework may release the identity after
-    // the context is freed (and the context's reference with it), see struct applesec_keychain
+    // the file keychain behind `identity`: kept while the engine lives, even past its context,
+    // because the handshake signs with the key in it; see struct applesec_keychain
     struct applesec_keychain *keychain;
 #endif
     int(* cert_verify_f)(const struct tlsuv_certificate_s* cert, void* v_ctx);
@@ -538,10 +538,6 @@ static void engine_dealloc(struct applesec_engine_s *e) {
     // released here, not in engine_free(): late NW callbacks may still use them
     if (e->ca) CFRelease(e->ca);
     if (e->identity) sec_release(e->identity);
-#if APPLESEC_FILE_KEYCHAIN
-    // after the identity: the last reference deletes the keychain
-    applesec_keychain_release(e->keychain);
-#endif
     if (e->protocol_parameters) nw_release(e->protocol_parameters);
     if (e->error) CFRelease(e->error);
     if (e->policies) CFRelease(e->policies);
@@ -554,6 +550,12 @@ static void engine_dealloc(struct applesec_engine_s *e) {
     // may run on the queue itself (last reference dropped by a callback): the queue
     // stays alive until that block returns
     dispatch_release(e->queue);
+#if APPLESEC_FILE_KEYCHAIN
+    // last: the engine's holders of the identity (protocol_parameters too, through its TLS
+    // options) are released by now; Network.framework's own reference goes later, see
+    // struct applesec_keychain. The last reference deletes the keychain.
+    applesec_keychain_release(e->keychain);
+#endif
     tlsuv__free(e);
 }
 
