@@ -21,9 +21,13 @@
 #include "um_debug.h"
 #include "util.h"
 
+#include <dirent.h>
+#include <errno.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -172,15 +176,8 @@ static void tls_free_ctx(tls_context* ctx) {
     if (c->ca_bundle) CFRelease(c->ca_bundle);
     if (c->ssl_chain) CFRelease(c->ssl_chain);
 #if APPLESEC_FILE_KEYCHAIN
-    if (c->tmp_keychain) {
-        SecKeychainDelete(c->tmp_keychain);
-        CFRelease(c->tmp_keychain);
-    }
-    if (c->tmp_keychain_path) {
-        unlink(c->tmp_keychain_path);
-        tlsuv__free(c->tmp_keychain_path);
-    }
-    memset_s(c->tmp_keychain_pw, sizeof(c->tmp_keychain_pw), 0, sizeof(c->tmp_keychain_pw));
+    // deleted now, or when the last engine that took the identity lets go of it
+    applesec_keychain_release(c->keychain);
 #else
     remove_keychain_items(c);
 #endif
@@ -1335,6 +1332,124 @@ static bool cert_matches_key(SecCertificateRef cert, SecKeyRef pub) {
     return eq;
 }
 
+#if APPLESEC_FILE_KEYCHAIN
+// Names the keychain files of this process. A path must never be reused: a keychain item that
+// is released late (see struct applesec_keychain) reopens its database *by path*, and a path
+// taken over by a newer keychain would hand it that one, which another thread may be
+// modifying at that moment. An address-derived name (the context's) is reused whenever
+// the allocator hands out the same block again.
+static unsigned next_keychain_seq(void) {
+    static _Atomic unsigned seq;
+    return atomic_fetch_add(&seq, 1);
+}
+
+// A process that exits before its last engine is deallocated (on the engine's queue, after
+// Network.framework's last callback) never deletes the keychain, and neither does one that crashed.
+// Remove the keychains of processes that are gone; those of running ones are left alone.
+static void sweep_dead_keychains(const char* dir) {
+    DIR* d = opendir(dir);
+    if (d == NULL) {
+        return;
+    }
+    static const char prefix[] = "tlsuv-", suffix[] = ".keychain";
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char* name = ent->d_name;
+        size_t len = strlen(name);
+        if (strncmp(name, prefix, sizeof(prefix) - 1) != 0 ||
+            len <= sizeof(prefix) + sizeof(suffix) ||
+            strcmp(name + len - (sizeof(suffix) - 1), suffix) != 0) {
+            continue;
+        }
+        char* end = NULL;
+        long pid = strtol(name + sizeof(prefix) - 1, &end, 10);
+        if (*end != '-' || pid <= 0 || pid == getpid()) {
+            continue;
+        }
+        // only ESRCH says it is gone: EPERM is a process of someone else, which is running
+        if (kill((pid_t) pid, 0) == 0 || errno != ESRCH) {
+            continue;
+        }
+        char path[1024];
+        snprintf(path, sizeof(path), "%s%s", dir, name);
+        UM_LOG(DEBG, "removing the temp keychain of process %ld: %s", pid, path);
+        unlink(path);
+    }
+    closedir(d);
+}
+
+// a new keychain with one reference, the caller's; NULL on failure
+static struct applesec_keychain* keychain_create(void) {
+    const char* dir = getenv("TMPDIR");
+    if (dir == NULL) {
+        dir = "/tmp/";
+    }
+    sweep_dead_keychains(dir);
+
+    struct applesec_keychain* k = tlsuv__calloc(1, sizeof(*k));
+    k->refs = 1;
+
+    char path[1024];
+    snprintf(path, sizeof(path), "%stlsuv-%d-%u.keychain", dir, (int) getpid(), next_keychain_seq());
+    unlink(path); // left behind by a process of the same pid that did not clean up
+
+    // random passphrase; the keychain never outlives the context and its engines
+    uint8_t pw[32];
+    _Static_assert(sizeof(k->pw) == sizeof(pw) * 2 + 1, "passphrase buffer size");
+    if (SecRandomCopyBytes(kSecRandomDefault, sizeof(pw), pw) != errSecSuccess) {
+        UM_LOG(ERR, "failed to generate keychain passphrase");
+        tlsuv__free(k);
+        return NULL;
+    }
+    for (size_t i = 0; i < sizeof(pw); i++) {
+        snprintf(k->pw + i * 2, 3, "%02x", pw[i]);
+    }
+    memset_s(pw, sizeof(pw), 0, sizeof(pw));
+
+    OSStatus rc = SecKeychainCreate(path, (UInt32)strlen(k->pw), k->pw, false, NULL, &k->kc);
+    if (rc != errSecSuccess) {
+        UM_LOG(ERR, "failed to create temp keychain: %s", applesec_error(rc));
+        memset_s(k->pw, sizeof(k->pw), 0, sizeof(k->pw));
+        tlsuv__free(k);
+        return NULL;
+    }
+    k->path = tlsuv__strdup(path);
+
+    // new keychains lock on sleep: a later import (cert renewal, context
+    // reconfiguration) would then fail with errSecAuthFailed
+    SecKeychainSettings settings = {
+        .version = SEC_KEYCHAIN_SETTINGS_VERS1,
+        .lockOnSleep = false,
+        .useLockInterval = false,
+        .lockInterval = INT_MAX,
+    };
+    rc = SecKeychainSetSettings(k->kc, &settings);
+    if (rc != errSecSuccess) {
+        UM_LOG(WARN, "failed to disable temp keychain auto-lock: %s", applesec_error(rc));
+    }
+    return k;
+}
+
+struct applesec_keychain* applesec_keychain_retain(struct applesec_keychain* k) {
+    if (k) {
+        atomic_fetch_add(&k->refs, 1);
+    }
+    return k;
+}
+
+void applesec_keychain_release(struct applesec_keychain* k) {
+    if (k == NULL || atomic_fetch_sub(&k->refs, 1) != 1) {
+        return;
+    }
+    SecKeychainDelete(k->kc);
+    CFRelease(k->kc);
+    unlink(k->path);
+    tlsuv__free(k->path);
+    memset_s(k->pw, sizeof(k->pw), 0, sizeof(k->pw));
+    tlsuv__free(k);
+}
+#endif
+
 // The temporary file keychain can be locked after set_own_cert() (explicitly, e.g.
 // `security lock-keychain`), and its key is then unusable: signing fails, or macOS
 // asks the user for a password they cannot know. Unlocking an unlocked keychain is
@@ -1342,9 +1457,9 @@ static bool cert_matches_key(SecCertificateRef cert, SecKeyRef pub) {
 // Keychain UI is left alone: SecKeychainSetUserInteractionAllowed() is process wide.
 void applesec_unlock_identity(struct applesec_ctx* c) {
 #if APPLESEC_FILE_KEYCHAIN
-    if (c->tmp_keychain == NULL) return;
-    OSStatus rc = SecKeychainUnlock(c->tmp_keychain, (UInt32)strlen(c->tmp_keychain_pw),
-                                    c->tmp_keychain_pw, true);
+    struct applesec_keychain* kc = c->keychain;
+    if (kc == NULL) return;
+    OSStatus rc = SecKeychainUnlock(kc->kc, (UInt32)strlen(kc->pw), kc->pw, true);
     if (rc != errSecSuccess) {
         UM_LOG(WARN, "failed to unlock temp keychain: %s", applesec_error(rc));
     }
@@ -1357,7 +1472,7 @@ void applesec_unlock_identity(struct applesec_ctx* c) {
 // the TLS client identity needs a SecIdentityRef, and the only public way to make
 // one is SecIdentityCreateWithCertificate(), which pairs a certificate with a
 // private key *that lives in a keychain*. So put both in a throwaway file
-// keychain that is deleted with the context.
+// keychain that is deleted once the context and its engines are gone.
 //
 // Consequence: the private key has to be extractable. Keys held by the platform
 // keychain (src/apple/keychain.c creates those non-extractable) take
@@ -1366,49 +1481,13 @@ static int make_identity(struct applesec_ctx* c, struct applesec_priv_key* key,
                          SecCertificateRef leaf, SecIdentityRef* identity) {
     *identity = NULL;
 
-    if (c->tmp_keychain == NULL) {
-        char path[1024];
-        const char* tmp = getenv("TMPDIR");
-        snprintf(path, sizeof(path), "%stlsuv-%d-%p.keychain",
-                 tmp ? tmp : "/tmp/", (int) getpid(), (void *) c);
-        unlink(path);
-
-        // random passphrase; the keychain never outlives the context
-        uint8_t pw[32];
-        char *pwhex = c->tmp_keychain_pw;
-        _Static_assert(sizeof(c->tmp_keychain_pw) == sizeof(pw) * 2 + 1, "passphrase buffer size");
-        if (SecRandomCopyBytes(kSecRandomDefault, sizeof(pw), pw) != errSecSuccess) {
-            UM_LOG(ERR, "failed to generate keychain passphrase");
+    if (c->keychain == NULL) {
+        c->keychain = keychain_create();
+        if (c->keychain == NULL) {
             return -1;
         }
-        for (size_t i = 0; i < sizeof(pw); i++) {
-            snprintf(pwhex + i * 2, 3, "%02x", pw[i]);
-        }
-        memset_s(pw, sizeof(pw), 0, sizeof(pw));
-
-        SecKeychainRef kc = NULL;
-        OSStatus rc = SecKeychainCreate(path, (UInt32)strlen(pwhex), pwhex, false, NULL, &kc);
-        if (rc != errSecSuccess) {
-            UM_LOG(ERR, "failed to create temp keychain: %s", applesec_error(rc));
-            return -1;
-        }
-
-        // new keychains lock on sleep: a later import (cert renewal, context
-        // reconfiguration) would then fail with errSecAuthFailed
-        SecKeychainSettings settings = {
-            .version = SEC_KEYCHAIN_SETTINGS_VERS1,
-            .lockOnSleep = false,
-            .useLockInterval = false,
-            .lockInterval = INT_MAX,
-        };
-        rc = SecKeychainSetSettings(kc, &settings);
-        if (rc != errSecSuccess) {
-            UM_LOG(WARN, "failed to disable temp keychain auto-lock: %s", applesec_error(rc));
-        }
-
-        c->tmp_keychain = kc;
-        c->tmp_keychain_path = tlsuv__strdup(path);
     }
+    SecKeychainRef tmp_keychain = c->keychain->kc;
 
     applesec_unlock_identity(c);
 
@@ -1428,7 +1507,7 @@ static int make_identity(struct applesec_ctx* c, struct applesec_priv_key* key,
     }
 
     CFArrayRef items = NULL;
-    OSStatus rc = import_key(pem, c->tmp_keychain, &items);
+    OSStatus rc = import_key(pem, tmp_keychain, &items);
     if (pem != key->pem) CFRelease(pem);
     if (items) CFRelease(items);
 
@@ -1444,13 +1523,13 @@ static int make_identity(struct applesec_ctx* c, struct applesec_priv_key* key,
         return -1;
     }
 
-    rc = SecCertificateAddToKeychain(leaf, c->tmp_keychain);
+    rc = SecCertificateAddToKeychain(leaf, tmp_keychain);
     if (rc != errSecSuccess && rc != errSecDuplicateItem) {
         UM_LOG(ERR, "failed to add certificate to keychain: %s", applesec_error(rc));
         return -1;
     }
 
-    rc = SecIdentityCreateWithCertificate(c->tmp_keychain, leaf, identity);
+    rc = SecIdentityCreateWithCertificate(tmp_keychain, leaf, identity);
     if (rc != errSecSuccess) {
         UM_LOG(ERR, "failed to create identity: %s", applesec_error(rc));
         return -1;

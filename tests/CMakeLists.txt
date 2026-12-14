@@ -56,6 +56,11 @@ if (TLSUV_TLSLIB STREQUAL "win32crypto")
     list(APPEND test_srcs win32crypto_verify_tests.cpp)
 endif ()
 
+# the temporary file keychain of the applesec client identity (macOS only, empty elsewhere)
+if (TLSUV_TLSLIB STREQUAL "applesec")
+    list(APPEND test_srcs applesec_keychain_tests.cpp)
+endif ()
+
 # tlsuv__add_ca_dir() is internal to the BoringSSL backend
 if (TLSUV_TLSLIB STREQUAL "boringssl")
     list(APPEND test_srcs boringssl_ca_dir_tests.cpp)

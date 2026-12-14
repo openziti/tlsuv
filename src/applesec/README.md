@@ -266,9 +266,21 @@ connection. `engine_handshake()` holds peer ciphertext back until the relay exis
   in a keychain* to become part of one. `make_identity()` has two versions:
   - **macOS** (default): `SecIdentityCreateWithCertificate` pairs the certificate with the
     key, both imported into a per-context temporary file keychain in `$TMPDIR`
-    (random passphrase, deleted with the context). The keychain's auto-lock is
+    (`tlsuv-<pid>-<n>.keychain`, random passphrase). The keychain's auto-lock is
     disabled and it is unlocked before each import, so a later `set_own_cert`
     (e.g. certificate renewal) works after the machine sleeps.
+    The keychain is reference counted: the context and every engine that took its
+    identity hold a reference, and the last one deletes it, so an engine that
+    outlives its context can still sign. Network.framework keeps its own reference
+    to the identity for seconds longer (about 10 s on macOS 27) and releases it on
+    its own queue, after the keychain is deleted; releasing a keychain item reopens
+    its database by path. So the file name comes from a process-wide counter, not
+    the context's address: a path taken over by a newer keychain hands that late
+    release a database another thread may be modifying, which crashes Security (a
+    NULL dereference in `DbImpl::open()`, seen in CI and reproduced by the
+    `[stress]` test). A process that exits (or crashes) before its engines are
+    deallocated cannot delete the keychain, so creating a keychain also removes the
+    `tlsuv-<pid>-*.keychain` files of processes that are no longer running.
   - **iOS** (and the other non-macOS targets), which have neither that call nor
     file keychains, and **macOS built with `-DTLSUV_APPLESEC_APP_KEYCHAIN=ON`**
     (which then uses the data protection keychain, `kSecUseDataProtectionKeychain`,

@@ -195,6 +195,11 @@ struct applesec_engine_s {
     CFMutableArrayRef policies;
     CFTypeRef ca;
     sec_identity_t identity;
+#if APPLESEC_FILE_KEYCHAIN
+    // the file keychain behind `identity`: kept while the engine lives, even past its context,
+    // because the handshake signs with the key in it; see struct applesec_keychain
+    struct applesec_keychain *keychain;
+#endif
     int(* cert_verify_f)(const struct tlsuv_certificate_s* cert, void* v_ctx);
     void *verify_ctx;
 };
@@ -545,6 +550,12 @@ static void engine_dealloc(struct applesec_engine_s *e) {
     // may run on the queue itself (last reference dropped by a callback): the queue
     // stays alive until that block returns
     dispatch_release(e->queue);
+#if APPLESEC_FILE_KEYCHAIN
+    // last: the engine's holders of the identity (protocol_parameters too, through its TLS
+    // options) are released by now; Network.framework's own reference goes later, see
+    // struct applesec_keychain. The last reference deletes the keychain.
+    applesec_keychain_release(e->keychain);
+#endif
     tlsuv__free(e);
 }
 
@@ -1583,6 +1594,9 @@ static struct applesec_engine_s *engine_alloc(struct applesec_ctx *sec_ctx) {
     e->hs_state = TLS_HS_BEFORE;
     e->ca = sec_ctx->ca_bundle ? CFRetain(sec_ctx->ca_bundle) : NULL;
     e->identity = new_client_identity(sec_ctx);
+#if APPLESEC_FILE_KEYCHAIN
+    e->keychain = applesec_keychain_retain(sec_ctx->keychain);
+#endif
     e->sock = -1;
     e->fips_required = sec_ctx->fips_required;
     e->cert_verify_f = sec_ctx->cert_verify_f;

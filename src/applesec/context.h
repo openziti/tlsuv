@@ -19,6 +19,7 @@
 #include "tlsuv/tls_engine.h"
 #include <Security/Security.h>
 #include <TargetConditionals.h>
+#include <stdatomic.h>
 
 // Where the client identity's key and certificate live: a temporary file keychain
 // on macOS, unless built with TLSUV_APPLESEC_APP_KEYCHAIN; the app's (data
@@ -27,6 +28,28 @@
 #define APPLESEC_FILE_KEYCHAIN 1
 #else
 #define APPLESEC_FILE_KEYCHAIN 0
+#endif
+
+#if APPLESEC_FILE_KEYCHAIN
+// The temporary file keychain behind a context's client identity, reference counted: the
+// context and every engine that took its identity hold a reference, and the last one deletes
+// the keychain, so an engine that outlives its context can still sign with the key.
+// Network.framework holds its own reference to an engine's identity for seconds after the
+// engine is gone (about 10 s on macOS 27) and releases it on its own queue, after the keychain
+// is deleted. Releasing a keychain item reopens its database by path: a deleted path has
+// not crashed in stress tests, a path a newer keychain has taken over crashes Security
+// (DbImpl::open()), so a path is never reused (see next_keychain_seq()).
+struct applesec_keychain {
+    _Atomic int refs;
+    SecKeychainRef kc;
+    char *path;
+    // random passphrase, kept to unlock the keychain before each import
+    char pw[65];
+};
+
+// NULL is accepted by both
+struct applesec_keychain *applesec_keychain_retain(struct applesec_keychain *kc);
+void applesec_keychain_release(struct applesec_keychain *kc);
 #endif
 
 // resolved once, at key load/generate time. The kSecAttrKeyType value from
@@ -47,11 +70,8 @@ struct applesec_ctx {
     // [SecIdentityRef, intermediate SecCertificateRef...]; engine.c turns it into a sec_identity_t
     CFArrayRef ssl_chain;
 #if APPLESEC_FILE_KEYCHAIN
-    // file keychain backing ssl_chain[0]; deleted with the context
-    SecKeychainRef tmp_keychain;
-    char *tmp_keychain_path;
-    // random passphrase of tmp_keychain, kept to unlock it before each import
-    char tmp_keychain_pw[65];
+    // file keychain backing ssl_chain[0]; deleted once the context and its engines let go
+    struct applesec_keychain *keychain;
 #else
     // persistent refs of the keys and certificates this context added to the
     // app's keychain for ssl_chain[0]; deleted with the context
