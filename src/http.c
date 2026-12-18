@@ -1139,8 +1139,9 @@ static bool end_queued(const tlsuv_http_req_t *req) {
 
 void tlsuv_http_req_end(tlsuv_http_req_t *req) {
     if (req->req_chunked) {
-        // the body ends once: ignore a repeated call, and one that comes after the body was sent
-        if (req->state > headers_sent || end_queued(req)) {
+        // the body ends once: ignore a repeated call, one that comes after the body was sent,
+        // and one for a request the client is done with
+        if (req->released || req->state > headers_sent || end_queued(req)) {
             return;
         }
 
@@ -1175,7 +1176,8 @@ int tlsuv_http_req_data(tlsuv_http_req_t *req, const char *body, size_t bodylen,
         return UV_EINVAL;
     }
 
-    if (req->state > headers_sent || end_queued(req)) {
+    // a released request (cancelled, failed or complete) only waits for the callbacks of its chunks
+    if (req->released || req->state > headers_sent || end_queued(req)) {
         return UV_EINVAL;
     }
 

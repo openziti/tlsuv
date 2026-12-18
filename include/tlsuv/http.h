@@ -397,7 +397,7 @@ int tlsuv_http_req_timeout(tlsuv_http_req_t* req, long millis);
  * @param bodylen
  * @param cb
  * @return 0 for success, or `UV_EINVAL` if the request method does not take a body,
- *         or its body was already sent or ended
+ *         its body was already sent or ended, or the request was cancelled, failed or completed
  * @see tlsuv_http_req_end
  */
 int tlsuv_http_req_data(tlsuv_http_req_t *req, const char *body, size_t bodylen, tlsuv_http_body_cb cb);

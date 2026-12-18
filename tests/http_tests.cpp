@@ -2817,3 +2817,53 @@ TEST_CASE("cancel the request from its body chunk callback", "[http]") {
     CHECK(ctx.body_cbs == std::vector<ssize_t>{0});
     CHECK(ctx.resp_code == UV_ECANCELED);
 }
+
+// A cancelled request lives on until the callback of a chunk still being written, which reports the write.
+// A streaming application sends its next chunk from that callback: the request must refuse it, and the end.
+TEST_CASE("body data after the request is cancelled", "[http]") {
+    UvLoopTest lt;
+    canned_server server(lt.loop, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", "");
+
+    struct ctx_s {
+        tlsuv_http_t clt{};
+        hold_before_poll *hold = nullptr;
+        int resp_code = 0;
+        std::vector<ssize_t> body_cbs;
+        int next_data_rc = 0;
+        bool body_left = false; // a chunk was left in the request body by the calls after the cancel
+    } ctx;
+
+    REQUIRE(tlsuv_http_init(lt.loop, &ctx.clt, server.url("http").c_str()) == 0);
+    tlsuv_http_req_t *req = tlsuv_http_req(&ctx.clt, "POST", "/post", [](tlsuv_http_resp_t *resp, void *data) {
+        auto c = static_cast<ctx_s *>(data);
+        c->resp_code = resp->code;
+        c->hold->stop();
+    }, &ctx);
+    tlsuv_http_req_header(req, "Transfer-Encoding", "chunked");
+    tlsuv_http_req_data(req, "part1", 5, [](tlsuv_http_req_t *req, char *, ssize_t status) {
+        auto c = static_cast<ctx_s *>(req->data);
+        c->body_cbs.push_back(status);
+        c->next_data_rc = tlsuv_http_req_data(req, "part2", 5, [](tlsuv_http_req_t *, char *, ssize_t) {});
+        tlsuv_http_req_end(req);
+        c->body_left = req->req_body != nullptr;
+    });
+
+    // part1 is written and its callback waits for the next poll: cancel the request before that
+    hold_before_poll hold(lt.loop,
+                          [req] { return req->state >= headers_sent && req->req_body == nullptr; },
+                          [&] { tlsuv_http_req_cancel(&ctx.clt, req); });
+    ctx.hold = &hold;
+    DEFER {
+        tlsuv_http_close(&ctx.clt, nullptr);
+        hold.close();
+        server.close();
+        lt.drain();
+    };
+
+    lt.run(UNTIL(!ctx.body_cbs.empty() && ctx.resp_code != 0));
+
+    CHECK(ctx.resp_code == UV_ECANCELED);
+    CHECK(ctx.body_cbs.size() == 1);
+    CHECK(ctx.next_data_rc == UV_EINVAL);
+    CHECK_FALSE(ctx.body_left);
+}
