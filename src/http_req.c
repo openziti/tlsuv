@@ -394,13 +394,28 @@ static void inflator_cb(void* ctx, const char* chunk, ssize_t len) {
 // Stop parsing before any callback of that message runs; the caller closes the connection.
 static int http_message_begin_cb(llhttp_t* parser) {
     tlsuv_http_req_t* req = parser->data;
+    llhttp_set_lenient_keep_alive(parser, 0); // set for an interim response only
     return req->state == completed ? HPE_USER : 0;
+}
+
+// an interim response (100 Continue, 103 Early Hints, ...) comes before the final one and is not delivered.
+// 101 is not interim: it switches the protocol (websocket upgrade)
+static bool is_interim(const llhttp_t* p) {
+    return p->status_code >= 100 && p->status_code < 200 && p->status_code != HTTP_STATUS_SWITCHING_PROTOCOLS;
 }
 
 static int http_headers_complete_cb(llhttp_t* p) {
     UM_LOG(VERB, "headers complete");
 
     tlsuv_http_req_t* req = p->data;
+    if (is_interim(p)) {
+        UM_LOG(VERB, "skipping interim response[%d %s]", p->status_code, req->resp.status);
+        // an interim response that is not keep-alive (Connection: close, or HTTP/1.0) would close the parser
+        // before the final response: only the final response decides whether the connection stays open
+        // (the next message clears this)
+        llhttp_set_lenient_keep_alive(p, 1);
+        return 1; // no body, go on parsing the next response
+    }
     req->state = headers_received;
 
     const char* compression = tlsuv_http_resp_header(&req->resp, "content-encoding");
@@ -452,6 +467,11 @@ static int http_status_cb(llhttp_t* parser, const char* status, size_t len) {
 static int http_message_cb(llhttp_t* parser) {
     UM_LOG(VERB, "message complete");
     tlsuv_http_req_t* r = parser->data;
+    if (is_interim(parser)) {
+        // keep waiting for the final response, its headers must not mix with the interim ones
+        free_hdr_list(&r->resp.headers);
+        return 0;
+    }
     r->state = completed;
     r->keepalive = llhttp_should_keep_alive(parser);
 
