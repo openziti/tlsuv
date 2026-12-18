@@ -633,10 +633,10 @@ TEST_CASE("close the client with a body write in flight", "[http]") {
     tlsuv_http_req_t *req = tlsuv_http_req(&clt, "POST", "/upload", [](tlsuv_http_resp_t *resp, void *data) {
         auto c = static_cast<ctx_s *>(data);
         c->events.push_back("response end " + std::to_string(resp->code));
-        // a request made while the client closes goes without its callbacks, and does not hold up the close
-        tlsuv_http_req(c->clt, "GET", "/retry", [](tlsuv_http_resp_t *resp, void *data) {
-            static_cast<ctx_s *>(data)->events.push_back("retry " + std::to_string(resp->code));
-        }, c);
+        // a closing client takes no new requests
+        if (tlsuv_http_req(c->clt, "GET", "/retry", [](tlsuv_http_resp_t *, void *) {}, c) != nullptr) {
+            c->events.emplace_back("retry accepted");
+        }
     }, &ctx);
     tlsuv_http_req_data(req, body.data(), body.size(), [](tlsuv_http_req_t *req, char *, ssize_t status) {
         static_cast<ctx_s *>(req->data)->events.push_back(status < 0 ? "body failed" : "body written");

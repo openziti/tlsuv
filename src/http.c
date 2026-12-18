@@ -65,6 +65,11 @@ static void free_http(tlsuv_http_t *clt);
 
 static void process_requests(uv_idle_t *ar);
 
+// like a closing libuv handle, a client that tlsuv_http_close() was called on takes no more calls
+static inline bool clt_closing(tlsuv_http_t *c) {
+    return uv_is_closing((const uv_handle_t *) &c->proc);
+}
+
 // initiate processing at the top of the next loop iteration
 static inline void safe_continue(tlsuv_http_t *c) {
     if (c && !uv_is_closing((const uv_handle_t *) &c->proc)) {
@@ -861,26 +866,11 @@ static void on_clt_close(uv_handle_t *h) {
 // Like a libuv handle, the client calls its close callback last: once its handle is closed and its last request is
 // freed, after the callbacks of the body chunks still being written when it was closed.
 static void finish_close(tlsuv_http_t *clt) {
-    if (!clt->proc_closed) {
+    if (!clt->proc_closed || clt->live_reqs > 0) {
         return;
     }
-
-    // Requests made after the close (from a callback, also one that comes after the handle is closed) go without
-    // their response callbacks. The close holds a request of its own while it frees them: freeing one comes back here.
-    clt->live_reqs++;
-    if (clt->active) {
-        tlsuv_http_req_t *req = clt->active;
-        clt->active = NULL;
-        free_req(req);
-    }
-    while (!STAILQ_EMPTY(&clt->requests)) {
-        tlsuv_http_req_t *req = STAILQ_FIRST(&clt->requests);
-        STAILQ_REMOVE_HEAD(&clt->requests, _next);
-        free_req(req);
-    }
-    if (--clt->live_reqs > 0) {
-        return;
-    }
+    // the close ended every request, and a closing client takes no new ones
+    assert(clt->active == NULL && STAILQ_EMPTY(&clt->requests));
     free_http(clt);
     if (clt->close_cb) {
         clt->close_cb(clt);
@@ -888,18 +878,19 @@ static void finish_close(tlsuv_http_t *clt) {
 }
 
 int tlsuv_http_close(tlsuv_http_t *clt, tlsuv_http_close_cb close_cb) {
+    // a second close would close the handle twice
+    if (clt->proc.type != UV_IDLE || clt_closing(clt)) {
+        return UV_EINVAL;
+    }
+
     if (clt->conn_timer) {
         uv_close((uv_handle_t *) clt->conn_timer, (uv_close_cb) tlsuv__free);
         clt->conn_timer = NULL;
     }
 
-    if (clt->proc.type == UV_IDLE) {
-        uv_ref((uv_handle_t *) &clt->proc);
-        clt->close_cb = close_cb;
-        uv_close((uv_handle_t *) &clt->proc, on_clt_close);
-    } else {
-        return UV_EINVAL;
-    }
+    uv_ref((uv_handle_t *) &clt->proc);
+    clt->close_cb = close_cb;
+    uv_close((uv_handle_t *) &clt->proc, on_clt_close);
     fail_all_requests(clt, UV_ECANCELED, uv_strerror(UV_ECANCELED));
     close_connection(clt);
 
@@ -931,6 +922,8 @@ static void http_set_prefix(tlsuv_http_t *clt, const char *pfx, size_t pfx_len) 
 }
 
 int tlsuv_http_set_url(tlsuv_http_t *clt, const char *url) {
+    if (clt_closing(clt)) return UV_EINVAL;
+
     struct tlsuv_url_s u;
 
     if (tlsuv_parse_url(&u, url) != 0) {
@@ -1016,8 +1009,11 @@ int tlsuv_http_init_with_src(uv_loop_t *l, tlsuv_http_t *clt, const char *url, t
     return 0;
 }
 
-void tlsuv_http_set_path_prefix(tlsuv_http_t *clt, const char *prefix) {
+int tlsuv_http_set_path_prefix(tlsuv_http_t *clt, const char *prefix) {
+    if (clt_closing(clt)) return UV_EINVAL;
+
     http_set_prefix(clt, prefix, prefix ? strlen(prefix) : 0);
+    return 0;
 }
 
 int tlsuv_http_init(uv_loop_t *l, tlsuv_http_t *clt, const char *url) {
@@ -1025,16 +1021,21 @@ int tlsuv_http_init(uv_loop_t *l, tlsuv_http_t *clt, const char *url) {
 }
 
 int tlsuv_http_connect_timeout(tlsuv_http_t *clt, long millis) {
+    if (clt_closing(clt)) return UV_EINVAL;
+
     clt->connect_timeout = millis;
     return 0;
 }
 
 int tlsuv_http_request_timeout(tlsuv_http_t* clt, long millis) {
+    if (clt_closing(clt)) return UV_EINVAL;
+
     clt->request_timeout = millis;
     return 0;
 }
 
 int tlsuv_http_req_timeout(tlsuv_http_req_t* req, long millis) {
+    if (req == NULL) return UV_EINVAL;
     req->timeout = millis;
 
     // only re-arm if the shared timer is already running the request timeout for this request.
@@ -1050,17 +1051,22 @@ int tlsuv_http_req_timeout(tlsuv_http_req_t* req, long millis) {
 }
 
 int tlsuv_http_idle_keepalive(tlsuv_http_t *clt, long millis) {
+    if (clt_closing(clt)) return UV_EINVAL;
+
     clt->keepalive = true;
     clt->idle_time = millis;
     return 0;
 }
 
-void tlsuv_http_set_ssl(tlsuv_http_t *clt, tls_context *tls) {
+int tlsuv_http_set_ssl(tlsuv_http_t *clt, tls_context *tls) {
+    if (clt_closing(clt)) return UV_EINVAL;
+
     clt->tls = tls;
+    return 0;
 }
 
 int tlsuv_http_set_connector(tlsuv_http_t *clt, const tlsuv_connector_t *connector) {
-    if (clt->src) {
+    if (clt->src || clt_closing(clt)) {
         return UV_EINVAL;
     }
 
@@ -1069,6 +1075,11 @@ int tlsuv_http_set_connector(tlsuv_http_t *clt, const tlsuv_connector_t *connect
 }
 
 tlsuv_http_req_t *tlsuv_http_req(tlsuv_http_t *clt, const char *method, const char *path, tlsuv_http_resp_cb resp_cb, void *ctx) {
+    // a zeroed client, or one whose init failed, has no handle to run requests on
+    if (clt->proc.type != UV_IDLE || clt_closing(clt)) {
+        return NULL;
+    }
+
     tlsuv_http_req_t *r = tlsuv__calloc(1, sizeof(tlsuv_http_req_t));
     http_req_init(r, method, path);
 
@@ -1095,12 +1106,15 @@ tlsuv_http_req_t *tlsuv_http_req(tlsuv_http_t *clt, const char *method, const ch
 }
 
 int tlsuv_http_cancel_all(tlsuv_http_t *clt) {
+    if (clt_closing(clt)) return UV_EINVAL;
+
     fail_all_requests(clt, UV_ECANCELED, uv_strerror(UV_ECANCELED));
     close_connection(clt);
     return 0;
 }
 
 int tlsuv_http_req_cancel(tlsuv_http_t *clt, tlsuv_http_req_t *req) {
+    if (req == NULL) return UV_EINVAL;
     return http_req_cancel_err(clt, req, UV_ECANCELED, NULL);
 }
 
@@ -1151,11 +1165,15 @@ int http_req_cancel_err(tlsuv_http_t *clt, tlsuv_http_req_t *req, int error, con
 }
 
 
-void tlsuv_http_header(tlsuv_http_t *clt, const char *name, const char *value) {
+int tlsuv_http_header(tlsuv_http_t *clt, const char *name, const char *value) {
+    if (clt_closing(clt)) return UV_EINVAL;
+
     set_http_header(&clt->headers, name, value);
+    return 0;
 }
 
 int tlsuv_http_req_header(tlsuv_http_req_t *req, const char *name, const char *value) {
+    if (req == NULL) return UV_EINVAL;
     if (strcasecmp(name, "transfer-encoding") == 0 &&
         strcmp(value, "chunked") == 0) {
 
@@ -1190,7 +1208,7 @@ static bool end_queued(const tlsuv_http_req_t *req) {
 }
 
 void tlsuv_http_req_end(tlsuv_http_req_t *req) {
-    if (req->req_chunked) {
+    if (req != NULL && req->req_chunked) {
         // the body ends once: ignore a repeated call, one that comes after the body was sent,
         // and one for a request whose response is over
         if (req->released || req->resp_ended || req->state > headers_sent || end_queued(req)) {
@@ -1221,6 +1239,7 @@ void tlsuv_http_req_end(tlsuv_http_req_t *req) {
 }
 
 int tlsuv_http_req_data(tlsuv_http_req_t *req, const char *body, size_t bodylen, tlsuv_http_body_cb cb) {
+    if (req == NULL) return UV_EINVAL;
     if (strcmp(req->method, "POST") != 0 &&
         strcmp(req->method, "PUT") != 0 &&
         strcmp(req->method, "PATCH") != 0 &&

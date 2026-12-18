@@ -2942,3 +2942,57 @@ TEST_CASE("body data from the callback of a cancelled chunk", "[http]") {
     CHECK(ctx.events == std::vector<std::string>{"part1 " + std::to_string(UV_ECANCELED),
                                                  "response end " + std::to_string(UV_ECANCELED)});
 }
+
+// Like a closing libuv handle, a closing client takes no more calls: no new requests, and the request functions take
+// the NULL it returns instead
+TEST_CASE("calls on the client after it is closed", "[http]") {
+    UvLoopTest lt;
+    tlsuv_http_t clt{};
+    REQUIRE(tlsuv_http_init(lt.loop, &clt, "http://127.0.0.1:1") == 0);
+
+    bool closed = false;
+    clt.data = &closed;
+    REQUIRE(tlsuv_http_close(&clt, [](tlsuv_http_t *c) { *static_cast<bool *>(c->data) = true; }) == 0);
+
+    tlsuv_http_req_t *req = tlsuv_http_req(&clt, "POST", "/post", [](tlsuv_http_resp_t *, void *) {}, nullptr);
+    CHECK(req == nullptr);
+    tlsuv_http_pair pairs[] = {{"name", "value"}};
+    CHECK(tlsuv_http_req_header(req, "Transfer-Encoding", "chunked") == UV_EINVAL);
+    CHECK(tlsuv_http_req_timeout(req, 1000) == UV_EINVAL);
+    CHECK(tlsuv_http_req_query(req, 1, pairs) == UV_EINVAL);
+    CHECK(tlsuv_http_req_data(req, "abc", 3, [](tlsuv_http_req_t *, char *, ssize_t) {}) == UV_EINVAL);
+    CHECK(tlsuv_http_req_form(req, 1, pairs) == UV_EINVAL);
+    tlsuv_http_req_end(req);
+    CHECK(tlsuv_http_req_cancel(&clt, req) == UV_EINVAL);
+
+    CHECK(tlsuv_http_set_url(&clt, "http://127.0.0.1:2") == UV_EINVAL);
+    CHECK(tlsuv_http_set_path_prefix(&clt, "/prefix") == UV_EINVAL);
+    CHECK(tlsuv_http_idle_keepalive(&clt, 1000) == UV_EINVAL);
+    CHECK(tlsuv_http_connect_timeout(&clt, 1000) == UV_EINVAL);
+    CHECK(tlsuv_http_request_timeout(&clt, 1000) == UV_EINVAL);
+    CHECK(tlsuv_http_set_ssl(&clt, testServerTLS()) == UV_EINVAL);
+    CHECK(tlsuv_http_set_connector(&clt, tlsuv_global_connector()) == UV_EINVAL);
+    CHECK(tlsuv_http_header(&clt, "X-Test", "value") == UV_EINVAL);
+    CHECK(tlsuv_http_cancel_all(&clt) == UV_EINVAL);
+    // a second close would close the handle twice
+    CHECK(tlsuv_http_close(&clt, nullptr) == UV_EINVAL);
+
+    lt.run(UNTIL(closed));
+    lt.drain();
+}
+
+// a client whose init failed is left zeroed: it has no handle to run requests on
+TEST_CASE("requests on a client that is not initialized", "[http]") {
+    UvLoopTest lt;
+    tlsuv_http_t clt{};
+
+    SECTION("zeroed") {
+    }
+    SECTION("init failed") {
+        REQUIRE(tlsuv_http_init(lt.loop, &clt, "ftp://127.0.0.1:1") == UV_EINVAL);
+    }
+
+    CHECK(tlsuv_http_req(&clt, "GET", "/", [](tlsuv_http_resp_t *, void *) {}, nullptr) == nullptr);
+    CHECK(tlsuv_http_close(&clt, nullptr) == UV_EINVAL);
+    lt.drain();
+}
