@@ -240,6 +240,7 @@ int tlsuv_http_init_with_src(uv_loop_t *l, tlsuv_http_t *clt, const char *url, t
  *
  * @param clt client struct
  * @param url new base URL
+ * @return 0 or error code; `UV_EINVAL` once tlsuv_http_close() was called
  */
  int tlsuv_http_set_url(tlsuv_http_t *clt, const char *url);
 
@@ -249,9 +250,9 @@ int tlsuv_http_init_with_src(uv_loop_t *l, tlsuv_http_t *clt, const char *url, t
  * Any request going out after this will be re-written to prepend prefix to request path.
  * @param clt
  * @param prefix path prefix, NULL to clear it
+ * @return 0, or `UV_EINVAL` once tlsuv_http_close() was called
  */
-
-void tlsuv_http_set_path_prefix(tlsuv_http_t *clt, const char *prefix);
+int tlsuv_http_set_path_prefix(tlsuv_http_t *clt, const char *prefix);
 
 /**
  * \brief Set idle timeout.
@@ -262,7 +263,7 @@ void tlsuv_http_set_path_prefix(tlsuv_http_t *clt, const char *prefix);
  * Note: this only controls client side of the connection, server side may close it at any time before timeout expires.
  * @param clt
  * @param millis timeout in milliseconds, use -1 to defer to server side closing connection, default is 0
- * @return 0 or error code
+ * @return 0, or `UV_EINVAL` once tlsuv_http_close() was called
  */
 int tlsuv_http_idle_keepalive(tlsuv_http_t *clt, long millis);
 
@@ -274,7 +275,7 @@ int tlsuv_http_idle_keepalive(tlsuv_http_t *clt, long millis);
  * Note: if timeout is larger than system default it has no practical effect.
  * @param clt
  * @param millis timeout in milliseconds, use 0 to use system level TCP timeout, default is 0
- * @return 0 or error code
+ * @return 0, or `UV_EINVAL` once tlsuv_http_close() was called
  */
 int tlsuv_http_connect_timeout(tlsuv_http_t *clt, long millis);
 
@@ -293,7 +294,7 @@ int tlsuv_http_connect_timeout(tlsuv_http_t *clt, long millis);
  * @param clt
  * @param millis timeout in milliseconds, use 0 to disable, default is 0.
  *        Any value <= 0 disables the timeout.
- * @return 0 or error code
+ * @return 0, or `UV_EINVAL` once tlsuv_http_close() was called
  */
 int tlsuv_http_request_timeout(tlsuv_http_t* clt, long millis);
 
@@ -305,8 +306,9 @@ int tlsuv_http_request_timeout(tlsuv_http_t* clt, long millis);
  * This operation only makes sense if client was initialized with `https` URL.
  * @see tlsuv_http_init()
  * @see tls_context
+ * @return 0, or `UV_EINVAL` once tlsuv_http_close() was called
  */
-void tlsuv_http_set_ssl(tlsuv_http_t *clt, tls_context *tls);
+int tlsuv_http_set_ssl(tlsuv_http_t *clt, tls_context *tls);
 
 /**
  * @brief Set a custom connector on the client.
@@ -318,6 +320,7 @@ void tlsuv_http_set_ssl(tlsuv_http_t *clt, tls_context *tls);
  *
  * @param clt the client
  * @param connector the connector to use
+ * @return 0, or `UV_EINVAL` for a client with a source, or once tlsuv_http_close() was called
  */
 int tlsuv_http_set_connector(tlsuv_http_t *clt, const tlsuv_connector_t *connector);
 
@@ -330,17 +333,19 @@ int tlsuv_http_set_connector(tlsuv_http_t *clt, const tlsuv_connector_t *connect
  * @param clt
  * @param name name of the header
  * @param value value
+ * @return 0, or `UV_EINVAL` once tlsuv_http_close() was called
  */
-void tlsuv_http_header(tlsuv_http_t *clt, const char *name, const char *value);
+int tlsuv_http_header(tlsuv_http_t *clt, const char *name, const char *value);
 
 /**
  * close client and release all resources associate with it
  *
  * Can be called from any callback of a request. A request that is not complete yet is cancelled, see
- * #tlsuv_http_cancel_all.
+ * #tlsuv_http_cancel_all. Like a closing libuv handle, the client takes no more calls from then on:
+ * tlsuv_http_req() returns NULL, and the other client functions (this one included) return `UV_EINVAL`.
  * @param clt
  * @param close_cb callback called after client is closed and all resources released. May be NULL.
- * @return 0 or error code
+ * @return 0, or `UV_EINVAL` for a client that is not initialized or is closed already
  */
 int tlsuv_http_close(tlsuv_http_t *clt, tlsuv_http_close_cb close_cb);
 
@@ -353,7 +358,9 @@ int tlsuv_http_close(tlsuv_http_t *clt, tlsuv_http_close_cb close_cb);
  * @param path request URI (including query)
  * @param resp_cb callback called after server has sent response headers.
  * @param ctx arbitrary data passed back in #resp_cb
- * @return request that should be modified by setting callbacks, headers, etc
+ * @return request that should be modified by setting callbacks, headers, etc, or NULL once tlsuv_http_close() was
+ *         called, and for a zeroed client or one whose init failed. The functions that take a request accept NULL:
+ *         they return `UV_EINVAL`, tlsuv_http_req_end() does nothing.
  */
 tlsuv_http_req_t *tlsuv_http_req(tlsuv_http_t *clt, const char *method, const char *path, tlsuv_http_resp_cb resp_cb, void *ctx);
 
@@ -456,7 +463,7 @@ int tlsuv_http_req_cancel(tlsuv_http_t *clt, tlsuv_http_req_t *req);
  * Can be called from any callback of a request.
  *
  * @param clt client
- * @return
+ * @return 0, or `UV_EINVAL` once tlsuv_http_close() was called
  */
 int tlsuv_http_cancel_all(tlsuv_http_t *clt);
 
