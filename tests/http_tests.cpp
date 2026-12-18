@@ -2515,6 +2515,31 @@ TEST_CASE("interim responses before the final response", "[http]") {
     CHECK(ctx.body == "ok");
 }
 
+// a server may switch protocols only for a request that asked for it with an Upgrade header: an unsolicited
+// 101 fails the request, and the connection, no longer speaking HTTP, is closed
+TEST_CASE("101 switching protocols for a request without upgrade", "[http]") {
+    UvLoopTest lt(3);
+    canned_server server(lt.loop, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                                  "\x81\x03" "abc", "");
+    server.keep_open = true; // the server must not be the one to close the connection
+    response_log ctx;
+    DEFER {
+        server.close();
+        tlsuv_http_close(&ctx.clt, nullptr);
+        lt.drain();
+    };
+
+    REQUIRE(tlsuv_http_init(lt.loop, &ctx.clt, server.url("http").c_str()) == 0);
+    tlsuv_http_idle_keepalive(&ctx.clt, 10000);
+    tlsuv_http_req(&ctx.clt, "GET", "/", response_log::resp_cb, &ctx);
+
+    lt.run(UNTIL(!ctx.resp_codes.empty()));
+
+    CHECK(ctx.resp_codes == std::vector<int>{UV_EINVAL});
+    CHECK(ctx.body.empty());
+    CHECK(ctx.clt.tr == nullptr);
+}
+
 // tlsuv_http_close() may be called from the final body callback also when the response is followed
 // by extra bytes: the request is still being parsed then, and is released only after the parse
 TEST_CASE("close http client from the final body callback of a response with extra data", "[http]") {

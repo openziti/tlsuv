@@ -396,6 +396,14 @@ static int http_message_begin_cb(llhttp_t* parser) {
     return req->state == completed ? HPE_USER : 0;
 }
 
+static bool has_header(um_header_list* hl, const char* name) {
+    tlsuv_http_hdr* h;
+    LIST_FOREACH(h, hl, _next) {
+        if (strcasecmp(h->name, name) == 0) return true;
+    }
+    return false;
+}
+
 // an interim response (100 Continue, 103 Early Hints, ...) comes before the final one and is not delivered.
 // 101 is not interim: it switches the protocol (websocket upgrade)
 static bool is_interim(const llhttp_t* p) {
@@ -409,6 +417,11 @@ static int http_headers_complete_cb(llhttp_t* p) {
     if (is_interim(p)) {
         UM_LOG(VERB, "skipping interim response[%d %s]", p->status_code, req->resp.status);
         return 1; // no body, go on parsing the next response
+    }
+    if (p->status_code == HTTP_STATUS_SWITCHING_PROTOCOLS && !has_header(&req->req_headers, "upgrade")) {
+        // the server switched to a protocol the request did not ask for: the connection does not speak HTTP anymore
+        UM_LOG(ERR, "req[%s %s] got 101 without asking for an upgrade", req->method, req->path);
+        return HPE_USER; // fails the request
     }
     req->state = headers_received;
 
