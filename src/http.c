@@ -228,8 +228,8 @@ static void body_done_add(tlsuv_http_req_t *req, struct body_chunk_s *chunk) {
 // the connection is closed, so a released request with chunks in the queue is freed after the last callback.
 static void run_body_cbs(tlsuv_http_req_t *req) {
     // a callback that ends the request comes back here: the callbacks still go in order, from the outer call
-    if (req->body_cbs_running) return;
-    req->body_cbs_running = true;
+    if (req->body_cbs_held) return;
+    req->body_cbs_held = true;
 
     struct body_chunk_s *chunk;
     while ((chunk = req->body_done) != NULL && chunk->done) {
@@ -240,7 +240,7 @@ static void run_body_cbs(tlsuv_http_req_t *req) {
         tlsuv__free(chunk);
     }
 
-    req->body_cbs_running = false;
+    req->body_cbs_held = false;
     if (req->released && req->body_done == NULL) {
         http_req_free(req);
         tlsuv__free(req);
@@ -629,19 +629,26 @@ static void tr_write_cb(uv_write_t *req, int status) {
     tlsuv__free(wr);
 }
 
+// `cb` is called once, also for a write that fails at once (the transport does not call back then)
 static void clt_write(tlsuv_http_t *clt, uv_buf_t *buf, void(*cb)(int,void*), void *arg) {
     assert(clt->src || clt->tr);
 
+    struct tr_write_req_s *wr = tlsuv__calloc(1, sizeof(*wr));
+    wr->cb = cb;
+    wr->arg = arg;
+    int rc;
     if (clt->src) {
-        struct tr_write_req_s *wr = tlsuv__calloc(1, sizeof(*wr));
-        wr->cb = cb;
-        wr->arg = arg;
-        uv_link_write(&clt->http_link, buf, 1, NULL, link_write_cb, wr);
-    } else if (clt->tr) {
-        struct tr_write_req_s *wr = tlsuv__calloc(1, sizeof(*wr));
-        wr->cb = cb;
-        wr->arg = arg;
-        clt->tr_write((uv_write_t*)wr, clt->tr, buf, 1, tr_write_cb);
+        rc = uv_link_write(&clt->http_link, buf, 1, NULL, link_write_cb, wr);
+    } else {
+        rc = clt->tr_write((uv_write_t*)wr, clt->tr, buf, 1, tr_write_cb);
+    }
+
+    if (rc < 0) {
+        UM_LOG(WARN, "http[%s:%s] write failed: %d/%s", clt->host, clt->port, rc, uv_strerror(rc));
+        if (cb) {
+            cb(rc, arg);
+        }
+        tlsuv__free(wr);
     }
 }
 
@@ -650,6 +657,11 @@ static void send_body(tlsuv_http_req_t *req) {
     if (c->active != req) {
         CLT_LOG(ERR, "attempt to send body for inactive request");
     }
+
+    // a write can complete (or fail) at once, calling back from clt_write: its chunk callback waits for the end
+    // of the loop, so the application can not end the request while it is being written
+    bool held = req->body_cbs_held;
+    req->body_cbs_held = true;
 
     uv_buf_t buf;
     while (req->req_body != NULL) {
@@ -700,6 +712,11 @@ static void send_body(tlsuv_http_req_t *req) {
                 req->state = body_sent;
             }
         }
+    }
+
+    req->body_cbs_held = held;
+    if (!held) {
+        run_body_cbs(req); // can free the request
     }
 }
 

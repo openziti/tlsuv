@@ -132,8 +132,8 @@ struct tlsuv_http_req_s {
     void *body_done;
     // internal: the client is done with this request, the last body chunk callback frees it
     bool released;
-    // internal: the body chunk callbacks are being called
-    bool body_cbs_running;
+    // internal: the body chunk callbacks wait: they are being called, or the client is writing the body
+    bool body_cbs_held;
     long timeout;
 
     bool req_chunked;

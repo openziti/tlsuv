@@ -2782,3 +2782,38 @@ TEST_CASE("request ends before its body is sent", "[http]") {
         CHECK(ctx.body_cbs[0].second == 0);
     }
 }
+
+// Over TLS a write can complete at once, so the body chunk callback could run while the client is still
+// writing the body. A callback that cancels the request must not free it under the client.
+TEST_CASE("cancel the request from its body chunk callback", "[http]") {
+    auto scheme = GENERATE(as<std::string>{}, "http", "https");
+    INFO("scheme: " << scheme);
+
+    struct ctx_s {
+        tlsuv_http_t clt{};
+        int resp_code = 0;
+        std::vector<ssize_t> body_cbs;
+    } ctx;
+
+    UvLoopTest lt;
+    REQUIRE(tlsuv_http_init(lt.loop, &ctx.clt, testServerURL(scheme).c_str()) == 0);
+    tlsuv_http_set_ssl(&ctx.clt, testServerTLS());
+    DEFER {
+        tlsuv_http_close(&ctx.clt, nullptr);
+        lt.drain();
+    };
+
+    tlsuv_http_req_t *req = tlsuv_http_req(&ctx.clt, "POST", "/post", [](tlsuv_http_resp_t *resp, void *data) {
+        static_cast<ctx_s *>(data)->resp_code = resp->code;
+    }, &ctx);
+    tlsuv_http_req_data(req, "abc", 3, [](tlsuv_http_req_t *req, char *, ssize_t status) {
+        auto c = static_cast<ctx_s *>(req->data);
+        c->body_cbs.push_back(status);
+        tlsuv_http_req_cancel(&c->clt, req);
+    });
+
+    lt.run(UNTIL(!ctx.body_cbs.empty() && ctx.resp_code != 0));
+
+    CHECK(ctx.body_cbs == std::vector<ssize_t>{0});
+    CHECK(ctx.resp_code == UV_ECANCELED);
+}

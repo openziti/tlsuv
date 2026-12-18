@@ -258,6 +258,64 @@ static void ordered_chunk_cb(tlsuv_http_req_t *, char *chunk, ssize_t status) {
 
 // an empty chunk has nothing to write, its callback still has to run after those of the chunks before it,
 // which are only done once the source link has written them
+// a src whose stream takes no writes: it is shut down for writing before the connection is reported,
+// so every write fails at once, with no write callback
+struct no_write_src : tcp_src {
+    tlsuv_src_connect_cb http_cb;
+    void *http_ctx;
+    uv_shutdown_t shutdown_req;
+};
+
+static int no_write_src_connect(tlsuv_src_t *sl, const char *host, const char *port,
+                                tlsuv_src_connect_cb cb, void *ctx) {
+    auto src = (no_write_src *) sl;
+    src->http_cb = cb;
+    src->http_ctx = ctx;
+    return tcp_src_connect(sl, host, port, [](tlsuv_src_t *sl, int status, void *) {
+        auto src = (no_write_src *) sl;
+        if (status == 0) {
+            uv_shutdown(&src->shutdown_req, (uv_stream_t *) &src->tcp, [](uv_shutdown_t *, int) {});
+        }
+        src->http_cb(sl, status, src->http_ctx);
+    }, nullptr);
+}
+
+// a body chunk whose write fails at once still gets its callback, with the error
+TEST_CASE("body chunk write that fails at once", "[http]") {
+    UvLoopTest test;
+    canned_server server(test.loop, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", "");
+
+    no_write_src src{};
+    src.loop = test.loop;
+    src.connect = no_write_src_connect;
+    src.release = tcp_src_release;
+    src.cancel = [](tlsuv_src_t *) {};
+
+    tlsuv_http_t clt{};
+    tlsuv_http_init_with_src(test.loop, &clt, server.url("http").c_str(), (tlsuv_src_t *) &src);
+
+    struct ctx_s {
+        int resp_code = 0;
+        std::vector<ssize_t> body_cbs;
+    } ctx;
+    DEFER {
+        tlsuv_http_close(&clt, nullptr);
+        server.close();
+        test.drain();
+    };
+    tlsuv_http_req_t *req = tlsuv_http_req(&clt, "POST", "/post", [](tlsuv_http_resp_t *resp, void *data) {
+        static_cast<ctx_s *>(data)->resp_code = resp->code;
+    }, &ctx);
+    tlsuv_http_req_data(req, "abc", 3, [](tlsuv_http_req_t *req, char *, ssize_t status) {
+        static_cast<ctx_s *>(req->data)->body_cbs.push_back(status);
+    });
+
+    test.run(UNTIL(!ctx.body_cbs.empty() && ctx.resp_code != 0));
+
+    CHECK(ctx.body_cbs == std::vector<ssize_t>{UV_EPIPE});
+    CHECK(ctx.resp_code < 0);
+}
+
 TEST_CASE("empty body chunk over custom src", "[http]") {
     auto scheme = GENERATE(as<std::string>{}, "http", "https");
     INFO("scheme: " << scheme);
