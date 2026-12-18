@@ -26,7 +26,7 @@ static void tls_read_cb(uv_link_t *link, ssize_t nread, const uv_buf_t *buf);
 static int tls_write(uv_link_t *link, uv_link_t *source, const uv_buf_t bufs[],
                      unsigned int nbufs, uv_stream_t *send_handle, uv_link_write_cb cb, void *arg);
 static void tls_close(uv_link_t *link, uv_link_t *source, uv_link_close_cb cb);
-static void tls_link_flush_io(tls_link_t *, uv_link_write_cb , void *);
+static int tls_link_flush_io(tls_link_t *, uv_link_write_cb , void *);
 static void tls_process_handshake(tls_link_t *tls);
 static void tls_process_app_data(tls_link_t *tls);
 static void tls_detach_engine(tls_link_t *tls);
@@ -248,13 +248,12 @@ static int tls_write(uv_link_t *l, uv_link_t *source, const uv_buf_t bufs[],
     }
 
     // make sure callback is called after the last SSL bytes are put on the wire
-    tls_link_flush_io(tls, cb, arg);
-    return 0;
+    return tls_link_flush_io(tls, cb, arg);
 
     error:
     UM_LOG(ERR, "TLS(%p) engine failed to wrap: %d(%s)", tls, tls_rc, tls->engine->strerror(tls->engine));
-    cb(l, tls_rc, arg);
-    return tls_rc;
+    // like uv_write(): a write that fails at once returns the error and takes no callback
+    return tls_rc == TLS_AGAIN ? UV_EAGAIN : UV_ECONNABORTED;
 }
 
 static void tls_close(uv_link_t *l, uv_link_t *source, uv_link_close_cb close_cb) {
@@ -268,10 +267,19 @@ struct flush_req {
     char *b;
     uv_link_write_cb cb;
     void *ctx;
+    bool returned;  // the parent's write call has returned
+    bool completed; // the parent called back before that
+    int status;
 };
 
 static void tls_link_io_write_cb(uv_link_t *l, int status, void *data) {
     struct flush_req *req = data;
+    if (!req->returned) {
+        // called back from inside the write call: tls_link_flush_io completes the write once that returns
+        req->completed = true;
+        req->status = status;
+        return;
+    }
     if (req->cb) {
         req->cb(l, status, req->ctx);
     }
@@ -281,7 +289,9 @@ static void tls_link_io_write_cb(uv_link_t *l, int status, void *data) {
     tlsuv__free(req);
 }
 
-static void tls_link_flush_io(tls_link_t *tls, uv_link_write_cb cb, void *ctx) {
+// Like uv_write(): returns the error of a parent write that fails at once, without calling `cb`.
+static int tls_link_flush_io(tls_link_t *tls, uv_link_write_cb cb, void *ctx) {
+    int rc = 0;
     struct flush_req *req = NULL;
     char *p;
     size_t len;
@@ -307,10 +317,27 @@ static void tls_link_flush_io(tls_link_t *tls, uv_link_write_cb cb, void *ctx) {
         uv_buf_t b = uv_buf_init(req->b, total);
         req->cb = cb;
         req->ctx = ctx;
-        uv_link_propagate_write(tls->parent, (uv_link_t *) tls, &b, 1, NULL, tls_link_io_write_cb, req);
+        rc = uv_link_propagate_write(tls->parent, (uv_link_t *) tls, &b, 1, NULL, tls_link_io_write_cb, req);
+        req->returned = true;
+        if (req->completed && rc >= 0) {
+            // the parent called back from inside its write call: a failure is returned, like one that fails at once
+            rc = req->status < 0 ? req->status : 0;
+        } else if (req->completed) {
+            UM_LOG(WARN, "TLS(%p) parent link called back from a write it failed (%d/%s): the write ends once",
+                   tls, rc, uv_strerror(rc));
+        }
+        if (rc < 0) {
+            // like uv_write(): a write that fails at once ends here, without its callback
+            UM_LOG(WARN, "TLS(%p) write failed: %d/%s", tls, rc, uv_strerror(rc));
+            tlsuv__free(req->b);
+            tlsuv__free(req);
+        } else if (req->completed) {
+            tls_link_io_write_cb((uv_link_t *) tls, req->status, req);
+        }
     }
     // ssl_out get caught up to put, just reset it
     WAB_INIT(*tls->ssl_out);
+    return rc;
 }
 
 static ssize_t tls_link_io_write(io_ctx ctx, const char *data, size_t data_len) {

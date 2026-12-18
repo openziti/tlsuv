@@ -256,6 +256,211 @@ static void ordered_chunk_cb(tlsuv_http_req_t *, char *chunk, ssize_t status) {
     chunk_cb_order.push_back(status != 0 ? "<error>" : (chunk && *chunk ? chunk : "<empty>"));
 }
 
+// a src whose stream takes no writes: it is shut down for writing before the connection is reported,
+// so every write fails at once, with no write callback
+struct no_write_src : tcp_src {
+    tlsuv_src_connect_cb http_cb;
+    void *http_ctx;
+    uv_shutdown_t shutdown_req;
+};
+
+static int no_write_src_connect(tlsuv_src_t *sl, const char *host, const char *port,
+                                tlsuv_src_connect_cb cb, void *ctx) {
+    auto src = (no_write_src *) sl;
+    src->http_cb = cb;
+    src->http_ctx = ctx;
+    return tcp_src_connect(sl, host, port, [](tlsuv_src_t *sl, int status, void *) {
+        auto src = (no_write_src *) sl;
+        if (status == 0) {
+            uv_shutdown(&src->shutdown_req, (uv_stream_t *) &src->tcp, [](uv_shutdown_t *, int) {});
+        }
+        src->http_cb(sl, status, src->http_ctx);
+    }, nullptr);
+}
+
+// a body chunk whose write fails at once still gets its callback, with the error
+TEST_CASE("body chunk write that fails at once", "[http]") {
+    UvLoopTest test;
+    canned_server server(test.loop, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", "");
+
+    no_write_src src{};
+    src.loop = test.loop;
+    src.connect = no_write_src_connect;
+    src.release = tcp_src_release;
+    src.cancel = [](tlsuv_src_t *) {};
+
+    tlsuv_http_t clt{};
+    tlsuv_http_init_with_src(test.loop, &clt, server.url("http").c_str(), (tlsuv_src_t *) &src);
+
+    struct ctx_s {
+        int resp_code = 0;
+        std::vector<ssize_t> body_cbs;
+    } ctx;
+    DEFER {
+        tlsuv_http_close(&clt, nullptr);
+        server.close();
+        test.drain();
+    };
+    tlsuv_http_req_t *req = tlsuv_http_req(&clt, "POST", "/post", [](tlsuv_http_resp_t *resp, void *data) {
+        static_cast<ctx_s *>(data)->resp_code = resp->code;
+    }, &ctx);
+    tlsuv_http_req_data(req, "abc", 3, [](tlsuv_http_req_t *req, char *, ssize_t status) {
+        static_cast<ctx_s *>(req->data)->body_cbs.push_back(status);
+    });
+
+    test.run(UNTIL(!ctx.body_cbs.empty() && ctx.resp_code != 0));
+
+    CHECK(ctx.body_cbs == std::vector<ssize_t>{UV_EPIPE});
+    CHECK(ctx.resp_code < 0);
+}
+
+// HTTPS over custom src writes through the TLS link. A TLS link write that fails at once must report the error to
+// the writer once: either as the return value or through the callback, never both.
+// The test engine runs `tls_write_hook` before each of its application data writes.
+static tls_context *hooked_tls;
+static int (*engine_write)(tlsuv_engine_t, const char *, size_t);
+static int (*tls_write_hook)(tlsuv_engine_t, const char *, size_t);
+static uv_tcp_t *hooked_tcp;
+
+static tlsuv_engine_t hooked_engine(tls_context *, const char *host) {
+    tlsuv_engine_t e = hooked_tls->new_engine(hooked_tls, host);
+    engine_write = e->write;
+    e->write = [](tlsuv_engine_t e, const char *data, size_t len) { return tls_write_hook(e, data, len); };
+    return e;
+}
+
+TEST_CASE("TLS write that fails at once over custom src", "[http]") {
+    enum class fail_by { engine, source };
+    auto by = GENERATE(fail_by::engine, fail_by::source);
+    INFO((by == fail_by::engine ? "the engine fails to write" : "the source link fails to write"));
+
+    UvLoopTest test;
+    tcp_src src{};
+    src.loop = test.loop;
+    src.connect = tcp_src_connect;
+    src.release = tcp_src_release;
+    src.cancel = [](tlsuv_src_t *) {};
+
+    hooked_tls = testServerTLS();
+    hooked_tcp = &src.tcp;
+    if (by == fail_by::engine) {
+        tls_write_hook = [](tlsuv_engine_t, const char *, size_t) { return (int) TLS_ERR; };
+    } else {
+        // the engine wraps the data, and the source link fails to write it: it is shut down for writing
+        tls_write_hook = [](tlsuv_engine_t e, const char *data, size_t len) {
+            static uv_shutdown_t shutdown_req;
+            if (uv_is_writable((uv_stream_t *) hooked_tcp)) {
+                uv_shutdown(&shutdown_req, (uv_stream_t *) hooked_tcp, [](uv_shutdown_t *, int) {});
+            }
+            return engine_write(e, data, len);
+        };
+    }
+    tls_context tls = *testServerTLS();
+    tls.new_engine = hooked_engine;
+
+    tlsuv_http_t clt{};
+    tlsuv_http_init_with_src(test.loop, &clt, testServerURL("https").c_str(), (tlsuv_src_t *) &src);
+    tlsuv_http_set_ssl(&clt, &tls);
+
+    struct ctx_s {
+        std::vector<ssize_t> body_cbs;
+    } ctx;
+    DEFER {
+        tlsuv_http_close(&clt, nullptr);
+        test.drain();
+    };
+    tlsuv_http_req_t *req = tlsuv_http_req(&clt, "POST", "/post", [](tlsuv_http_resp_t *, void *) {}, &ctx);
+    tlsuv_http_req_data(req, "abc", 3, [](tlsuv_http_req_t *req, char *, ssize_t status) {
+        static_cast<ctx_s *>(req->data)->body_cbs.push_back(status);
+    });
+
+    test.run(UNTIL(!ctx.body_cbs.empty()));
+
+    // the request header write failed the same way before the chunk: its buffer is freed once
+    CHECK(ctx.body_cbs == std::vector<ssize_t>{by == fail_by::engine ? UV_ECONNABORTED : UV_EPIPE});
+}
+
+// A src that breaks the uv_write() rule the way the TLS link used to: once `failing`, a write calls back with the
+// error and also returns it. The write still ends once.
+struct both_src : tcp_src {
+    tlsuv_src_connect_cb http_cb;
+    void *http_ctx;
+    uv_link_methods_t methods;
+    int (*write)(uv_link_t *, uv_link_t *, const uv_buf_t[], unsigned int, uv_stream_t *, uv_link_write_cb, void *);
+};
+static both_src *failing_src;
+static bool failing;
+
+static int both_src_connect(tlsuv_src_t *sl, const char *host, const char *port,
+                            tlsuv_src_connect_cb cb, void *ctx) {
+    auto src = (both_src *) sl;
+    src->http_cb = cb;
+    src->http_ctx = ctx;
+    return tcp_src_connect(sl, host, port, [](tlsuv_src_t *sl, int status, void *) {
+        auto src = (both_src *) sl;
+        if (status == 0) {
+            src->methods = *src->link->methods;
+            src->write = src->methods.write;
+            src->methods.write = [](uv_link_t *l, uv_link_t *source, const uv_buf_t bufs[], unsigned int nbufs,
+                                    uv_stream_t *send_handle, uv_link_write_cb cb, void *arg) {
+                if (!failing) {
+                    return failing_src->write(l, source, bufs, nbufs, send_handle, cb, arg);
+                }
+                cb(source, UV_EPIPE, arg);
+                return (int) UV_EPIPE;
+            };
+            src->link->methods = &src->methods;
+        }
+        src->http_cb(sl, status, src->http_ctx);
+    }, nullptr);
+}
+
+TEST_CASE("body chunk write over a src that calls back from a write it fails", "[http]") {
+    auto scheme = GENERATE("http", "https");
+    INFO(scheme);
+
+    UvLoopTest test;
+    both_src src{};
+    src.loop = test.loop;
+    src.connect = both_src_connect;
+    src.release = tcp_src_release;
+    src.cancel = [](tlsuv_src_t *) {};
+    failing_src = &src;
+    // over TLS the handshake goes through first: the source fails from the first application data on
+    failing = std::string(scheme) == "http";
+
+    hooked_tls = testServerTLS();
+    tls_write_hook = [](tlsuv_engine_t e, const char *data, size_t len) {
+        failing = true;
+        return engine_write(e, data, len);
+    };
+    tls_context tls = *testServerTLS();
+    tls.new_engine = hooked_engine;
+
+    tlsuv_http_t clt{};
+    tlsuv_http_init_with_src(test.loop, &clt, testServerURL(scheme).c_str(), (tlsuv_src_t *) &src);
+    tlsuv_http_set_ssl(&clt, &tls);
+
+    struct ctx_s {
+        std::vector<ssize_t> body_cbs;
+    } ctx;
+    DEFER {
+        tlsuv_http_close(&clt, nullptr);
+        test.drain();
+    };
+    tlsuv_http_req_t *req = tlsuv_http_req(&clt, "POST", "/post", [](tlsuv_http_resp_t *, void *) {}, &ctx);
+    tlsuv_http_req_data(req, "abc", 3, [](tlsuv_http_req_t *req, char *, ssize_t status) {
+        static_cast<ctx_s *>(req->data)->body_cbs.push_back(status);
+    });
+
+    test.run(UNTIL(!ctx.body_cbs.empty()));
+    // a second callback of the same write would come at once
+    test.run(1);
+
+    // each write ends once (ASan reports a second free of its request)
+    CHECK(ctx.body_cbs == std::vector<ssize_t>{UV_EPIPE});
+}
+
 // an empty chunk has nothing to write, its callback still has to run after those of the chunks before it,
 // which are only done once the source link has written them
 TEST_CASE("empty body chunk over custom src", "[http]") {
@@ -335,6 +540,8 @@ struct ws_src_run {
     std::vector<std::string> received;
     std::vector<ssize_t> read_errors;
     int write_after_failure = 0; // what a write from the failed connect callback returned
+    int write_rc = 1; // what the write from the connect callback returned
+    std::vector<int> write_status; // one entry per call of its write callback
     bool close_on_connect_error = true;
     bool closing = false;
     bool closed = false;
@@ -374,7 +581,14 @@ struct ws_src_run {
         static char msg[] = "hello over src";
         uv_buf_t buf = uv_buf_init(msg, sizeof(msg) - 1);
         auto wr = new uv_write_t;
-        int rc = tlsuv_websocket_write(wr, &run->ws, &buf, [](uv_write_t *w, int) { delete w; });
+        wr->data = run;
+        int rc = tlsuv_websocket_write(wr, &run->ws, &buf, [](uv_write_t *w, int status) {
+            ((ws_src_run *) w->data)->write_status.push_back(status);
+            delete w;
+        });
+        // like uv_write(): a write that fails at once is not called back
+        if (rc != 0) delete wr;
+        run->write_rc = rc;
         if (status != 0) {
             run->write_after_failure = rc;
             if (run->close_on_connect_error) run->close();
@@ -432,6 +646,70 @@ TEST_CASE("wss over custom src with an untrusted certificate", "[websocket]") {
     // the websocket is closed by the time the app hears about it
     CHECK(run.write_after_failure == UV_ECONNRESET);
     CHECK(run.read_errors.empty());
+}
+
+// The message the application writes once connected fails at once: the TLS engine fails to encrypt it, or the
+// source link fails to write it. Like uv_write(), the write returns the error and is not called back.
+TEST_CASE("wss write that fails at once over custom src", "[websocket]") {
+    enum class fail_by { engine, source };
+    static fail_by by;
+    by = GENERATE(fail_by::engine, fail_by::source);
+    INFO((by == fail_by::engine ? "the engine fails to write" : "the source link fails to write"));
+
+    static int app_writes;
+    app_writes = 0;
+    hooked_tls = testServerTLS();
+    // the first write is the upgrade request, the second the application's message
+    tls_write_hook = [](tlsuv_engine_t e, const char *data, size_t len) {
+        if (++app_writes == 1) {
+            return engine_write(e, data, len);
+        }
+        if (by == fail_by::engine) {
+            return (int) TLS_ERR;
+        }
+        static uv_shutdown_t shutdown_req;
+        if (uv_is_writable((uv_stream_t *) hooked_tcp)) {
+            uv_shutdown(&shutdown_req, (uv_stream_t *) hooked_tcp, [](uv_shutdown_t *, int) {});
+        }
+        return engine_write(e, data, len);
+    };
+    tls_context tls = *testServerTLS();
+    tls.new_engine = hooked_engine;
+
+    ws_src_run run;
+    hooked_tcp = &run.src.tcp;
+    tlsuv_websocket_set_tls(&run.ws, &tls);
+    REQUIRE(run.connect(WSS_TEST_URL) == 0);
+    run.test.run(UNTIL(run.write_rc != 1));
+    run.close();
+    run.wait_closed();
+
+    CHECK(run.connect_status == std::vector<int>{0});
+    CHECK(run.write_rc == (by == fail_by::engine ? UV_ECONNABORTED : UV_EPIPE));
+    CHECK(run.write_status.empty());
+}
+
+// A write or a ping before the upgrade completes fails, and the websocket still connects
+TEST_CASE("websocket write and ping before it is connected", "[websocket]") {
+    ws_src_run run;
+    REQUIRE(run.connect(WS_TEST_URL) == 0);
+
+    CHECK(tlsuv_websocket_ping(&run.ws) == UV_ENOTCONN);
+    static char msg[] = "too early";
+    uv_buf_t buf = uv_buf_init(msg, sizeof(msg) - 1);
+    uv_write_t wr{};
+    static std::vector<int> early_status;
+    early_status.clear();
+    CHECK(tlsuv_websocket_write(&wr, &run.ws, &buf, [](uv_write_t *, int status) {
+        early_status.push_back(status);
+    }) == UV_ENOTCONN);
+    run.wait_closed();
+    // not called back, like uv_write()
+    CHECK(early_status.empty());
+
+    CHECK(run.connect_status == std::vector<int>{0});
+    CHECK(run.write_status == std::vector<int>{0});
+    CHECK(run.received == std::vector<std::string>{"hello over src"});
 }
 
 TEST_CASE("close websocket over custom src after a failed connect", "[websocket]") {

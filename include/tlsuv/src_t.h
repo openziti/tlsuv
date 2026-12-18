@@ -71,6 +71,9 @@ typedef void (*tlsuv_src_release_t)(tlsuv_src_t *sl);
  *   The client closes its connection with uv_link_close() on the last link of its chain, which closes `link` too
  *   (its close method runs; tlsuv does not use `link` afterwards). That can happen inside the source's own read
  *   callback. For the next connection the source provides a usable `link` again.
+ *   Writes follow uv_write(): a write method that returns an error does not call its callback, and one that
+ *   returns 0 calls it once. Closing `link` must complete the writes still pending, with an error if they were not
+ *   written, even after its close callback.
  *
  * cancel(src)
  *   The HTTP client calls it when its connect timeout expired (the requests have been failed already), and again
