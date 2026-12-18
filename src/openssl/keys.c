@@ -23,6 +23,7 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <string.h>
 
 #include "../p11.h"
 #include "../um_debug.h"
@@ -202,24 +203,41 @@ static int verify_ecdsa_sig(EC_KEY *ec, const EVP_MD *hash, const char* data, si
     return rc == 1 ? 0 : -1;
 }
 
+// the digest `md` asks for; hash_NONE (NULL) only for a key whose algorithm
+// takes the message itself, e.g. ML-DSA: OpenSSL names no default digest ("UNDEF") for it
+static int sig_digest(EVP_PKEY *pk, enum hash_algo md, const EVP_MD **hash) {
+    switch (md) {
+        case hash_SHA256: *hash = EVP_sha256(); return 0;
+        case hash_SHA384: *hash = EVP_sha384(); return 0;
+        case hash_SHA512: *hash = EVP_sha512(); return 0;
+        case hash_NONE: {
+            char name[64] = "";
+            if (EVP_PKEY_get_default_digest_name(pk, name, sizeof(name)) > 0 && strcmp(name, "UNDEF") == 0) {
+                *hash = NULL;
+                return 0;
+            }
+            UM_LOG(WARN, "key needs a digest, hash_NONE refused");
+            return -1;
+        }
+    }
+    UM_LOG(WARN, "unsupported hash algorithm[%d]", (int) md);
+    return -1;
+}
+
 int verify_signature (EVP_PKEY *pk, enum hash_algo md, const char* data, size_t datalen, const char* sig, size_t siglen) {
     const EVP_MD *hash = NULL;
-    switch (md) {
-        case hash_SHA256: hash = EVP_sha256(); break;
-        case hash_SHA384: hash = EVP_sha384(); break;
-        case hash_SHA512: hash = EVP_sha512(); break;
-        default:
-            break;
-    }
-
-    EVP_MD_CTX *digestor = EVP_MD_CTX_new();
-    if (EVP_DigestVerifyInit(digestor, NULL, hash, NULL, pk) != 1 ||
-        EVP_DigestVerifyUpdate(digestor, data, datalen) != 1) {
-        UM_LOG(WARN, "failed to create digest: %s", tls_error(ERR_get_error()));
+    if (pk == NULL || sig_digest(pk, md, &hash) != 0) {
         return -1;
     }
 
-    int rc = EVP_DigestVerifyFinal(digestor, (const uint8_t *)sig, siglen);
+    // one-shot: ML-DSA has no streaming verify
+    EVP_MD_CTX *digestor = EVP_MD_CTX_new();
+    int rc = EVP_DigestVerifyInit(digestor, NULL, hash, NULL, pk);
+    if (rc == 1) {
+        rc = EVP_DigestVerify(digestor, (const uint8_t *)sig, siglen, (const uint8_t *)data, datalen);
+    } else {
+        UM_LOG(WARN, "failed to set up verify: %s", tls_error(ERR_get_error()));
+    }
     EVP_MD_CTX_free(digestor);
 
     if (rc != 1 && EVP_PKEY_id(pk) == EVP_PKEY_EC) {
@@ -252,30 +270,20 @@ static void privkey_free(tlsuv_private_key_t k) {
 
 static int privkey_sign(tlsuv_private_key_t pk, enum hash_algo md, const char *data, size_t datalen, char *sig, size_t *siglen) {
     struct priv_key_s *priv = (struct priv_key_s *) pk;
-    int rc = 0;
-    EVP_MD_CTX *digest = EVP_MD_CTX_new();
-    EVP_PKEY_CTX *pctx = NULL;
-
     const EVP_MD *hash = NULL;
-    switch (md) {
-        case hash_SHA256: hash = EVP_sha256(); break;
-        case hash_SHA384: hash = EVP_sha384(); break;
-        case hash_SHA512: hash = EVP_sha512(); break;
-        default:
-            break;
+    if (sig_digest(priv->pkey, md, &hash) != 0) {
+        return -1;
     }
 
-    if ((EVP_DigestSignInit(digest, &pctx, hash, NULL, priv->pkey) != 1) ||
-        (EVP_DigestSignUpdate(digest, data, datalen) != 1)) {
-        unsigned long err = ERR_get_error();
-        UM_LOG(WARN, "failed to setup digest %ld/%s", err, ERR_lib_error_string(err));
-        rc = -1;
-    }
-
-    if (EVP_DigestSignFinal(digest, (uint8_t *)sig, siglen) != 1) {
-        unsigned long err = ERR_get_error();
-        UM_LOG(WARN, "failed to sign digest %ld/%s", err, ERR_lib_error_string(err));
-        rc = -1;
+    // one-shot: ML-DSA has no streaming sign
+    int rc = -1;
+    EVP_MD_CTX *digest = EVP_MD_CTX_new();
+    if (EVP_DigestSignInit(digest, NULL, hash, NULL, priv->pkey) != 1) {
+        UM_LOG(WARN, "failed to set up signing: %s", tls_error(ERR_get_error()));
+    } else if (EVP_DigestSign(digest, (uint8_t *)sig, siglen, (const uint8_t *)data, datalen) != 1) {
+        UM_LOG(WARN, "failed to sign: %s", tls_error(ERR_get_error()));
+    } else {
+        rc = 0;
     }
 
     EVP_MD_CTX_free(digest);

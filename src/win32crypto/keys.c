@@ -21,6 +21,8 @@
 
 #include <tlsuv/tls_engine.h>
 #include <ncrypt.h>
+#include <string.h>
+#include <wchar.h>
 
 #define PK_HDR "-----BEGIN PRIVATE KEY-----"
 #define PK_HEADER PK_HDR "\n"
@@ -287,9 +289,103 @@ static int pub_pem(tlsuv_public_key_t k, char **pem, size_t *pem_len) {
     return 0;
 }
 
+// ML-DSA (FIPS 204) in CNG: Windows 11 24H2 / Windows Server 2025 with the November 2025
+// update. Defined here because MinGW and older SDKs lack them; values from the SDK's bcrypt.h.
+#define TLSUV_MLDSA_ALGORITHM L"ML-DSA"
+#define TLSUV_PQDSA_PUBLIC_BLOB L"PQDSAPUBLICBLOB"
+#define TLSUV_MLDSA_PUBLIC_MAGIC 0x4B505344
+#define TLSUV_PAD_PQDSA 0x00000020
+
+// BCRYPT_PQDSA_KEY_BLOB, followed by the WCHAR parameter set (with its NUL) and the key
+struct pqdsa_key_blob {
+    ULONG dwMagic;
+    ULONG cbParameterSet;
+    ULONG cbKey;
+};
+
+// BCRYPT_PQDSA_PADDING_INFO
+struct pqdsa_padding_info {
+    PUCHAR pbCtx;
+    ULONG cbCtx;
+    LPCWSTR pszPrehashAlgId;
+};
+
+static const struct {
+    const char *oid;
+    const WCHAR *param_set;
+} mldsa_params[] = {
+    {"2.16.840.1.101.3.4.3.17", L"44"},
+    {"2.16.840.1.101.3.4.3.18", L"65"},
+    {"2.16.840.1.101.3.4.3.19", L"87"},
+};
+
+int win32crypto_verify_pure(const CERT_PUBLIC_KEY_INFO *spki, const char *data, size_t datalen,
+                            const char *sig, size_t siglen) {
+    const WCHAR *param_set = NULL;
+    for (size_t i = 0; spki->Algorithm.pszObjId && i < sizeof(mldsa_params) / sizeof(mldsa_params[0]); i++) {
+        if (strcmp(spki->Algorithm.pszObjId, mldsa_params[i].oid) == 0) {
+            param_set = mldsa_params[i].param_set;
+            break;
+        }
+    }
+    if (param_set == NULL) {
+        UM_LOG(WARN, "key needs a digest, hash_NONE refused");
+        return -1;
+    }
+
+    int rc = -1;
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_KEY_HANDLE key = NULL;
+    BYTE *blob = NULL;
+
+    NTSTATUS st = BCryptOpenAlgorithmProvider(&alg, TLSUV_MLDSA_ALGORITHM, NULL, 0);
+    if (!BCRYPT_SUCCESS(st)) {
+        UM_LOG(WARN, "ML-DSA is not available in this version of Windows: 0x%lX", (unsigned long) st);
+        goto done;
+    }
+
+    // the SubjectPublicKeyInfo BIT STRING holds the raw ML-DSA public key (RFC 9881)
+    ULONG cb_param = (ULONG) ((wcslen(param_set) + 1) * sizeof(WCHAR));
+    ULONG cb_key = spki->PublicKey.cbData;
+    ULONG blob_len = (ULONG) sizeof(struct pqdsa_key_blob) + cb_param + cb_key;
+    blob = tlsuv__malloc(blob_len);
+    struct pqdsa_key_blob *hdr = (struct pqdsa_key_blob *) blob;
+    hdr->dwMagic = TLSUV_MLDSA_PUBLIC_MAGIC;
+    hdr->cbParameterSet = cb_param;
+    hdr->cbKey = cb_key;
+    memcpy(blob + sizeof(*hdr), param_set, cb_param);
+    memcpy(blob + sizeof(*hdr) + cb_param, spki->PublicKey.pbData, cb_key);
+
+    st = BCryptImportKeyPair(alg, NULL, TLSUV_PQDSA_PUBLIC_BLOB, &key, blob, blob_len, 0);
+    if (!BCRYPT_SUCCESS(st)) {
+        UM_LOG(ERR, "failed to import ML-DSA public key: 0x%lX", (unsigned long) st);
+        goto done;
+    }
+
+    // pure ML-DSA with an empty context, as JWS uses it (RFC 9964)
+    struct pqdsa_padding_info pad = {NULL, 0, NULL};
+    st = BCryptVerifySignature(key, &pad, (PUCHAR) data, (ULONG) datalen,
+                               (PUCHAR) sig, (ULONG) siglen, TLSUV_PAD_PQDSA);
+    if (BCRYPT_SUCCESS(st)) {
+        rc = 0;
+    } else {
+        UM_LOG(ERR, "Signature verification failed: 0x%lX", (unsigned long) st);
+    }
+
+done:
+    if (key) BCryptDestroyKey(key);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    tlsuv__free(blob);
+    return rc;
+}
+
 static int pub_verify(struct tlsuv_public_key_s * pubkey, enum hash_algo md,
     const char *data, size_t datalen, const char *sig, size_t siglen) {
     struct win32crypto_public_key_s *pub = (struct win32crypto_public_key_s*)pubkey;
+    if (md == hash_NONE) {
+        return win32crypto_verify_pure(pub->info, data, datalen, sig, siglen);
+    }
+
     int rc = 0;
     LPCWSTR hash_algo_id = NULL;
     BCRYPT_ALG_HANDLE hash_algo = NULL;
