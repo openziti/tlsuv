@@ -47,7 +47,7 @@ namespace {
 using x509_ptr = std::unique_ptr<X509, decltype(&X509_free)>;
 using store_ptr = std::unique_ptr<X509_STORE, decltype(&X509_STORE_free)>;
 using ctx_ptr = std::unique_ptr<X509_STORE_CTX, decltype(&X509_STORE_CTX_free)>;
-using hash_fn = uint32_t (*)(X509_NAME *);
+using hash_fn = uint32_t (*)(const X509_NAME *);
 
 std::string slurp(const char *path) {
     std::ifstream f(path, std::ios::binary);

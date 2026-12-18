@@ -90,5 +90,6 @@
   },
   "overrides": [
   ],
-  "builtin-baseline": "62159a45e18f3a9ac0548628dcaf74fcb60c6ff9"
+  "$comment": "builtin-baseline: microsoft/vcpkg master 2026-12-18; openssl 3.5.10 (LTS), libuv 1.53.0, llhttp 9.4.4, zlib 1.4, mbedtls 3.6.8, boringssl 2026-08-13",
+  "builtin-baseline": "97085b00efdb109e522b6a19ee6261358b3a7b31"
 }
