@@ -17,6 +17,7 @@
 #include <tlsuv/tls_engine.h>
 
 #include "cert.h"
+#include "keys.h"
 #include "../alloc.h"
 #include "../cert_text.h"
 #include "../um_debug.h"
@@ -135,6 +136,9 @@ static int cert_verify(const struct tlsuv_certificate_s *cert, enum hash_algo md
         goto done;
     }
     CERT_PUBLIC_KEY_INFO *pk = &cert_ctx->pCertInfo->SubjectPublicKeyInfo;
+    if (md == hash_NONE) {
+        return win32crypto_verify_pure(pk, data, datalen, sig, siglen);
+    }
     if (!CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
                                      pk, 0, NULL, &key)) {
         LOG_LAST_ERROR(ERR, "Failed to import public key");

@@ -37,6 +37,10 @@ struct win32crypto_public_key_s {
 extern int win32crypto_generate_key(tlsuv_private_key_t *key);
 extern int win32crypto_load_key(tlsuv_private_key_t *key, const char *data, size_t datalen);
 
+// pure-signature verify (hash_NONE): ML-DSA keys, on a Windows version whose CNG has ML-DSA
+extern int win32crypto_verify_pure(const CERT_PUBLIC_KEY_INFO *spki, const char *data, size_t datalen,
+                                   const char *sig, size_t siglen);
+
 extern int win32crypto_gen_keychain_key(tlsuv_private_key_t *pk, const char *id);
 extern int win32crypto_load_keychain_key(tlsuv_private_key_t *pk, const char *name);
 extern int win32crypto_remove_keychain_key(const char *name);

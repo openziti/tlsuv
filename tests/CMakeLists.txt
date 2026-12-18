@@ -45,6 +45,7 @@ set(test_srcs
         stream_tests.cpp
         stream_server_tests.cpp
         key_tests.cpp
+        mldsa_tests.cpp
         connector_tests.cpp
 )
 

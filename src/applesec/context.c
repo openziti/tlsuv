@@ -986,12 +986,14 @@ static SecKeyAlgorithm sign_algo(enum applesec_key_type type, enum hash_algo alg
         case hash_SHA256: return kSecKeyAlgorithmECDSASignatureDigestX962SHA256;
         case hash_SHA384: return kSecKeyAlgorithmECDSASignatureDigestX962SHA384;
         case hash_SHA512: return kSecKeyAlgorithmECDSASignatureDigestX962SHA512;
+        default: break; // hash_NONE: no ML-DSA in Security.framework
         }
     } else if (type == APPLESEC_KEY_RSA) {
         switch (algo) {
         case hash_SHA256: return kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA256;
         case hash_SHA384: return kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA384;
         case hash_SHA512: return kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA512;
+        default: break;
         }
     }
     return NULL;
@@ -1004,6 +1006,7 @@ static SecKeyAlgorithm sign_algo_raw(enum applesec_key_type type, enum hash_algo
     case hash_SHA256: return kSecKeyAlgorithmECDSASignatureDigestRFC4754SHA256;
     case hash_SHA384: return kSecKeyAlgorithmECDSASignatureDigestRFC4754SHA384;
     case hash_SHA512: return kSecKeyAlgorithmECDSASignatureDigestRFC4754SHA512;
+    default: break;
     }
     return NULL;
 }

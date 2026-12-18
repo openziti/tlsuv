@@ -43,7 +43,10 @@ enum TLS_RESULT {
 enum hash_algo {
     hash_SHA256,
     hash_SHA384,
-    hash_SHA512
+    hash_SHA512,
+    // no pre-hash: sign/verify the message itself, for algorithms that hash
+    // internally (ML-DSA). Backends without such a key type refuse it.
+    hash_NONE,
 };
 
 #ifdef _WIN32
