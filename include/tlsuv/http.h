@@ -128,6 +128,12 @@ struct tlsuv_http_req_s {
     bool parsing;
     // internal: the application ended this request from a callback while it was parsing
     bool stopped;
+    // internal: body chunks taken off req_body, written or cancelled, waiting for their callback, in order
+    void *body_done;
+    // internal: the client is done with this request, the last body chunk callback frees it
+    bool released;
+    // internal: the body chunk callbacks are being called
+    bool body_cbs_running;
     long timeout;
 
     bool req_chunked;

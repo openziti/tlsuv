@@ -19,6 +19,7 @@
 
 #include <catch2/catch_all.hpp>
 
+#include <atomic>
 #include <cassert>
 #include <string>
 #include <uv.h>
@@ -61,7 +62,7 @@ struct canned_server {
     std::string reply;
     std::string trailer;
     std::string request; // what the server read of the first request
-    bool done = false; // the connection has been closed by the server
+    std::atomic<bool> done{false}; // the connection has been closed by the server (read from other threads too)
     bool keep_open = false; // after the reply (and no trailer) the connection stays open until the client closes it
 
     canned_server(uv_loop_t *loop, std::string reply, std::string trailer) :
