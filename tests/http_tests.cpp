@@ -2470,6 +2470,76 @@ TEST_CASE("unsolicited data after a complete response", "[http]") {
     CHECK((ctx.clt.tr == nullptr) == closed);
 }
 
+// interim (1xx) responses come before the final one: the application sees only the final response,
+// without the headers of the interim ones
+TEST_CASE("interim responses before the final response", "[http]") {
+    const std::string final_resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const std::string early_hints = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n";
+    auto [name, reply, trailer] = GENERATE_COPY(table<std::string, std::string, std::string>({
+        {"103 in the same read", early_hints + final_resp, ""},
+        {"103 in an earlier read", early_hints, final_resp},
+        {"100 continue", "HTTP/1.1 100 Continue\r\n\r\n" + final_resp, ""},
+        {"several interim responses", "HTTP/1.1 100 Continue\r\n\r\n" + early_hints + early_hints + final_resp, ""},
+        {"an unknown 1xx", "HTTP/1.1 199 Whatever\r\nX-Interim: 1\r\n\r\n" + final_resp, ""},
+    }));
+    INFO(name);
+
+    struct interim_log : response_log {
+        std::string status;
+        bool interim_headers = false; // a header of an interim response reached the application
+    };
+    UvLoopTest lt(3);
+    canned_server server(lt.loop, reply, trailer);
+    interim_log ctx;
+    DEFER {
+        server.close();
+        tlsuv_http_close(&ctx.clt, nullptr);
+        lt.drain();
+    };
+
+    REQUIRE(tlsuv_http_init(lt.loop, &ctx.clt, server.url("http").c_str()) == 0);
+    tlsuv_http_req(&ctx.clt, "GET", "/", [](tlsuv_http_resp_t *resp, void *data) {
+        auto c = static_cast<interim_log *>(data);
+        c->status = resp->status ? resp->status : "";
+        c->interim_headers = tlsuv_http_resp_header(resp, "link") != nullptr ||
+                             tlsuv_http_resp_header(resp, "x-interim") != nullptr;
+        response_log::resp_cb(resp, data);
+    }, &ctx);
+
+    lt.run(UNTIL(!ctx.body_ends.empty()));
+
+    CHECK(ctx.resp_codes == std::vector<int>{HTTP_STATUS_OK});
+    CHECK(ctx.status == "OK");
+    CHECK_FALSE(ctx.interim_headers);
+    CHECK(ctx.body_ends == std::vector<ssize_t>{UV_EOF});
+    CHECK(ctx.body == "ok");
+}
+
+// a server may switch protocols only for a request that asked for it with an Upgrade header: an unsolicited
+// 101 fails the request, and the connection, no longer speaking HTTP, is closed
+TEST_CASE("101 switching protocols for a request without upgrade", "[http]") {
+    UvLoopTest lt(3);
+    canned_server server(lt.loop, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                                  "\x81\x03" "abc", "");
+    server.keep_open = true; // the server must not be the one to close the connection
+    response_log ctx;
+    DEFER {
+        server.close();
+        tlsuv_http_close(&ctx.clt, nullptr);
+        lt.drain();
+    };
+
+    REQUIRE(tlsuv_http_init(lt.loop, &ctx.clt, server.url("http").c_str()) == 0);
+    tlsuv_http_idle_keepalive(&ctx.clt, 10000);
+    tlsuv_http_req(&ctx.clt, "GET", "/", response_log::resp_cb, &ctx);
+
+    lt.run(UNTIL(!ctx.resp_codes.empty()));
+
+    CHECK(ctx.resp_codes == std::vector<int>{UV_EINVAL});
+    CHECK(ctx.body.empty());
+    CHECK(ctx.clt.tr == nullptr);
+}
+
 // tlsuv_http_close() may be called from the final body callback also when the response is followed
 // by extra bytes: the request is still being parsed then, and is released only after the parse
 TEST_CASE("close http client from the final body callback of a response with extra data", "[http]") {
