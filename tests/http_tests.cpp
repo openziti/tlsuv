@@ -22,7 +22,9 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 #include <tlsuv/http.h>
 #include <tlsuv/tls_engine.h>
@@ -2614,3 +2616,329 @@ TEST_CASE("mock_keychain_client_cert_test", "[http]") {
 }
 #endif
 
+// A canned_server on a loop of its own, in its own thread: it answers while the client's loop is held.
+struct threaded_canned_server {
+    uv_loop_t loop{};
+    std::unique_ptr<canned_server> server;
+    uv_async_t stop{};
+    std::thread thread;
+
+    explicit threaded_canned_server(std::string reply) {
+        REQUIRE(uv_loop_init(&loop) == 0);
+        server = std::make_unique<canned_server>(&loop, std::move(reply), "");
+        // closing the connection with request body bytes unread resets it, and on Windows the reset drops the
+        // reply the client has not read yet: the client closes the connection
+        server->keep_open = true;
+        stop.data = server.get();
+        uv_async_init(&loop, &stop, [](uv_async_t *a) {
+            static_cast<canned_server *>(a->data)->close();
+            uv_close((uv_handle_t *) a, nullptr);
+        });
+        thread = std::thread([this] { uv_run(&loop, UV_RUN_DEFAULT); });
+    }
+
+    ~threaded_canned_server() {
+        uv_async_send(&stop);
+        thread.join();
+        CHECK(uv_loop_close(&loop) == 0);
+    }
+};
+
+// The client writes a request from its idle handle, and libuv calls the write callbacks only after the next
+// poll. Holding the client's loop between those writes and that poll, until `held_until` is true (5 seconds at
+// most), lets a server in another thread answer before that poll, so the poll reads the response first.
+// `hold_if` says when the request is written, `before_hold` runs then. A request that fails before that is
+// freed: its response callback calls stop(), so `hold_if` does not read it.
+struct hold_before_poll {
+    uv_prepare_t prepare{};
+    std::function<bool()> hold_if;
+    std::function<void()> before_hold;
+    std::function<bool()> held_until;
+
+    hold_before_poll(uv_loop_t *loop, std::function<bool()> cond, std::function<void()> action,
+                     std::function<bool()> until = nullptr) :
+            hold_if(std::move(cond)), before_hold(std::move(action)), held_until(std::move(until)) {
+        uv_prepare_init(loop, &prepare);
+        prepare.data = this;
+        uv_prepare_start(&prepare, [](uv_prepare_t *p) {
+            auto h = static_cast<hold_before_poll *>(p->data);
+            if (!h->hold_if()) return;
+            uv_prepare_stop(p);
+            h->before_hold();
+            if (!h->held_until) return;
+            const uint64_t deadline = uv_hrtime() + 5 * 1000 * 1000 * 1000ULL;
+            while (!h->held_until() && uv_hrtime() < deadline) {
+                uv_sleep(1);
+            }
+            CHECK(h->held_until());
+        });
+    }
+
+    void stop() {
+        uv_prepare_stop(&prepare);
+    }
+
+    void close() {
+        if (!uv_is_closing((uv_handle_t *) &prepare)) uv_close((uv_handle_t *) &prepare, nullptr);
+    }
+};
+
+// The body callback of a chunk whose write completes after the response must get a live request.
+TEST_CASE("response read before the request body write completes", "[http]") {
+    threaded_canned_server srv("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+
+    struct ctx_s {
+        hold_before_poll *hold = nullptr;
+        int resp_code = 0;
+        bool resp_done = false;
+        std::vector<ssize_t> body_writes; // status of each call of the request body callback
+    } ctx;
+
+    UvLoopTest lt;
+    tlsuv_http_t clt{};
+    REQUIRE(tlsuv_http_init(lt.loop, &clt, srv.server->url("http").c_str()) == 0);
+    tlsuv_http_req_t *req = tlsuv_http_req(&clt, "POST", "/post", [](tlsuv_http_resp_t *resp, void *data) {
+        auto c = static_cast<ctx_s *>(data);
+        c->resp_code = resp->code;
+        if (resp->code < 0) c->hold->stop();
+        resp->body_cb = [](tlsuv_http_req_t *req, char *, ssize_t len) {
+            if (len < 0) static_cast<ctx_s *>(req->data)->resp_done = true;
+        };
+    }, &ctx);
+    static const char body[] = "this is a test message";
+    tlsuv_http_req_data(req, body, strlen(body), [](tlsuv_http_req_t *req, char *, ssize_t status) {
+        static_cast<ctx_s *>(req->data)->body_writes.push_back(status);
+    });
+
+    hold_before_poll hold(lt.loop, [req] { return req->state >= body_sent; }, [] {},
+                          [&srv] { return srv.server->replied.load(); });
+    ctx.hold = &hold;
+    DEFER {
+        tlsuv_http_close(&clt, nullptr);
+        hold.close();
+        lt.drain();
+    };
+
+    lt.run(UNTIL(ctx.resp_done && !ctx.body_writes.empty()));
+
+    CHECK(ctx.resp_code == HTTP_STATUS_OK);
+    CHECK(ctx.body_writes == std::vector<ssize_t>{0});
+}
+
+// The request can end before its whole body is sent: the response is complete, or the application cancels the
+// request or closes the client while a chunk is being written and another one waits to be sent.
+// Every chunk gets its callback, UV_ECANCELED for the ones that were not sent, in the order they were given.
+TEST_CASE("request ends before its body is sent", "[http]") {
+    enum class end_by { response, cancel, close };
+    auto by = GENERATE(end_by::response, end_by::cancel, end_by::close);
+    static const char *const by_names[] = {"complete response", "tlsuv_http_req_cancel", "tlsuv_http_close"};
+    INFO("ended by " << by_names[(int) by]);
+
+    threaded_canned_server srv("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+
+    struct ctx_s {
+        hold_before_poll *hold = nullptr;
+        std::vector<std::pair<std::string, ssize_t>> body_cbs; // chunk and status, in the order of the callbacks
+    } ctx;
+
+    UvLoopTest lt;
+    tlsuv_http_t clt{};
+    bool closed = false;
+    REQUIRE(tlsuv_http_init(lt.loop, &clt, srv.server->url("http").c_str()) == 0);
+    tlsuv_http_req_t *req = tlsuv_http_req(&clt, "POST", "/post", [](tlsuv_http_resp_t *resp, void *data) {
+        if (resp->code < 0) static_cast<ctx_s *>(data)->hold->stop();
+    }, &ctx);
+    static tlsuv_http_body_cb body_cb = [](tlsuv_http_req_t *req, char *chunk, ssize_t status) {
+        static_cast<ctx_s *>(req->data)->body_cbs.emplace_back(chunk, status);
+    };
+    tlsuv_http_req_header(req, "Transfer-Encoding", "chunked");
+    tlsuv_http_req_data(req, "part1", 5, body_cb);
+
+    // part1 is written, its callback waits for the next poll; part2 and the end of the body wait for the next
+    // idle callback, and the response, the cancel or the close comes first
+    hold_before_poll hold(lt.loop,
+                          [req] { return req->state >= headers_sent && req->req_body == nullptr; },
+                          [&] {
+                              tlsuv_http_req_data(req, "part2", 5, body_cb);
+                              tlsuv_http_req_end(req);
+                              if (by == end_by::cancel) {
+                                  tlsuv_http_req_cancel(&clt, req);
+                              } else if (by == end_by::close) {
+                                  tlsuv_http_close(&clt, nullptr);
+                                  closed = true;
+                              }
+                          },
+                          [&srv] { return srv.server->replied.load(); });
+    ctx.hold = &hold;
+    DEFER {
+        if (!closed) tlsuv_http_close(&clt, nullptr);
+        hold.close();
+        lt.drain();
+    };
+
+    lt.run(UNTIL(ctx.body_cbs.size() == 2));
+
+    REQUIRE(ctx.body_cbs.size() == 2);
+    CHECK(ctx.body_cbs[0].first == "part1");
+    CHECK(ctx.body_cbs[1] == std::pair<std::string, ssize_t>{"part2", UV_ECANCELED});
+    if (by == end_by::response) {
+        CHECK(ctx.body_cbs[0].second == 0);
+    }
+}
+
+// Over TLS a write can complete at once, so the body chunk callback could run while the client is still
+// writing the body. A callback that cancels the request must not free it under the client.
+// (Over plain http the callback comes after the next poll, which can read the response first.)
+TEST_CASE("cancel the request from its body chunk callback", "[http]") {
+    std::string scheme = "https";
+
+    struct ctx_s {
+        tlsuv_http_t clt{};
+        int resp_code = 0;
+        std::vector<ssize_t> body_cbs;
+    } ctx;
+
+    UvLoopTest lt;
+    REQUIRE(tlsuv_http_init(lt.loop, &ctx.clt, testServerURL(scheme).c_str()) == 0);
+    tlsuv_http_set_ssl(&ctx.clt, testServerTLS());
+    DEFER {
+        tlsuv_http_close(&ctx.clt, nullptr);
+        lt.drain();
+    };
+
+    tlsuv_http_req_t *req = tlsuv_http_req(&ctx.clt, "POST", "/post", [](tlsuv_http_resp_t *resp, void *data) {
+        static_cast<ctx_s *>(data)->resp_code = resp->code;
+    }, &ctx);
+    tlsuv_http_req_data(req, "abc", 3, [](tlsuv_http_req_t *req, char *, ssize_t status) {
+        auto c = static_cast<ctx_s *>(req->data);
+        c->body_cbs.push_back(status);
+        tlsuv_http_req_cancel(&c->clt, req);
+    });
+
+    lt.run(UNTIL(!ctx.body_cbs.empty() && ctx.resp_code != 0));
+
+    CHECK(ctx.body_cbs == std::vector<ssize_t>{0});
+    CHECK(ctx.resp_code == UV_ECANCELED);
+}
+
+// A request the client is done with (cancelled, or its client closed) lives on until the callback of a chunk
+// still being written, which reports the write. The application can still call into the request from that
+// callback: a streaming application sends its next chunk. The request refuses more body (data, end or form), and
+// still has its client: a closed client calls its close callback after the request's last callback.
+TEST_CASE("calls on a request from its chunk callback after a cancel or close", "[http]") {
+    auto close_client = GENERATE(false, true);
+    INFO((close_client ? "client closed" : "request cancelled"));
+
+    UvLoopTest lt;
+    canned_server server(lt.loop, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", "");
+
+    struct ctx_s {
+        tlsuv_http_t clt{};
+        hold_before_poll *hold = nullptr;
+        bool closed = false;
+        std::vector<std::string> events; // the chunk callback, the end of the response and the close callback
+        int resp_code = 0;
+        std::vector<ssize_t> body_cbs;
+        int next_data_rc = 0;
+        int form_rc = 0;
+        int timeout_rc = -1;
+        tlsuv_http_t *client = nullptr; // req->client in the chunk callback
+        bool body_left = false; // a chunk was left in the request body by the calls after the cancel
+    } ctx;
+
+    ctx.clt.data = &ctx;
+    REQUIRE(tlsuv_http_init(lt.loop, &ctx.clt, server.url("http").c_str()) == 0);
+    tlsuv_http_req_t *req = tlsuv_http_req(&ctx.clt, "POST", "/post", [](tlsuv_http_resp_t *resp, void *data) {
+        auto c = static_cast<ctx_s *>(data);
+        c->resp_code = resp->code;
+        c->events.emplace_back("response end");
+        c->hold->stop();
+    }, &ctx);
+    tlsuv_http_req_header(req, "Transfer-Encoding", "chunked");
+    tlsuv_http_req_data(req, "part1", 5, [](tlsuv_http_req_t *req, char *, ssize_t status) {
+        auto c = static_cast<ctx_s *>(req->data);
+        c->body_cbs.push_back(status);
+        c->events.emplace_back("chunk");
+        c->client = req->client;
+        c->timeout_rc = tlsuv_http_req_timeout(req, 1000);
+        c->next_data_rc = tlsuv_http_req_data(req, "part2", 5, [](tlsuv_http_req_t *, char *, ssize_t) {});
+        tlsuv_http_pair form[] = {{"name", "value"}};
+        c->form_rc = tlsuv_http_req_form(req, 1, form);
+        tlsuv_http_req_end(req);
+        c->body_left = req->req_body != nullptr;
+    });
+
+    // part1 is written and its callback waits for the next poll: end the request before that
+    hold_before_poll hold(lt.loop,
+                          [req] { return req->state >= headers_sent && req->req_body == nullptr; },
+                          [&] {
+                              if (close_client) {
+                                  tlsuv_http_close(&ctx.clt, [](tlsuv_http_t *clt) {
+                                      static_cast<ctx_s *>(clt->data)->events.emplace_back("close");
+                                  });
+                                  ctx.closed = true;
+                              } else {
+                                  tlsuv_http_req_cancel(&ctx.clt, req);
+                              }
+                          });
+    ctx.hold = &hold;
+    DEFER {
+        if (!ctx.closed) tlsuv_http_close(&ctx.clt, nullptr);
+        hold.close();
+        server.close();
+        lt.drain();
+    };
+
+    size_t expected = close_client ? 3 : 2;
+    lt.run(UNTIL(ctx.events.size() == expected));
+
+    CHECK(ctx.resp_code == UV_ECANCELED);
+    CHECK(ctx.body_cbs.size() == 1);
+    CHECK(ctx.client == &ctx.clt);
+    // the end of the response comes at the cancel or the close, the chunk callback when its write is done
+    if (close_client) {
+        CHECK(ctx.events == std::vector<std::string>{"response end", "chunk", "close"});
+    } else {
+        CHECK(ctx.events == std::vector<std::string>{"response end", "chunk"});
+    }
+    CHECK(ctx.timeout_rc == 0);
+    CHECK(ctx.next_data_rc == UV_EINVAL);
+    CHECK(ctx.form_rc == UV_EINVAL);
+    CHECK_FALSE(ctx.body_left);
+}
+
+// A request is cancelled before its body is sent: its chunk callbacks get UV_ECANCELED, before the end of the
+// response. The response is over, so a chunk sent from one of those callbacks is refused: it would get its
+// callback after the end of the response.
+TEST_CASE("body data from the callback of a cancelled chunk", "[http]") {
+    UvLoopTest lt;
+
+    struct ctx_s {
+        std::vector<std::string> events;
+        int next_data_rc = 0;
+    } ctx;
+
+    tlsuv_http_t clt{};
+    REQUIRE(tlsuv_http_init(lt.loop, &clt, "http://127.0.0.1:1") == 0);
+    DEFER {
+        tlsuv_http_close(&clt, nullptr);
+        lt.drain();
+    };
+    tlsuv_http_req_t *req = tlsuv_http_req(&clt, "POST", "/post", [](tlsuv_http_resp_t *resp, void *data) {
+        static_cast<ctx_s *>(data)->events.push_back("response end " + std::to_string(resp->code));
+    }, &ctx);
+    tlsuv_http_req_header(req, "Transfer-Encoding", "chunked");
+    tlsuv_http_req_data(req, "part1", 5, [](tlsuv_http_req_t *req, char *, ssize_t status) {
+        auto c = static_cast<ctx_s *>(req->data);
+        c->events.push_back("part1 " + std::to_string(status));
+        c->next_data_rc = tlsuv_http_req_data(req, "part2", 5, [](tlsuv_http_req_t *req, char *, ssize_t status) {
+            static_cast<ctx_s *>(req->data)->events.push_back("part2 " + std::to_string(status));
+        });
+    });
+
+    REQUIRE(tlsuv_http_req_cancel(&clt, req) == 0);
+
+    CHECK(ctx.next_data_rc == UV_EINVAL);
+    CHECK(ctx.events == std::vector<std::string>{"part1 " + std::to_string(UV_ECANCELED),
+                                                 "response end " + std::to_string(UV_ECANCELED)});
+}

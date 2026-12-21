@@ -55,6 +55,8 @@ static void tr_read_cb(uv_stream_t *s, ssize_t nread, const uv_buf_t *buf);
 static void tr_alloc_cb(uv_handle_t *s, size_t suggested_size, uv_buf_t *buf);
 
 static void fail_active_request(tlsuv_http_t *c, int code, const char *msg);
+static void free_req(tlsuv_http_req_t *req);
+static void finish_close(tlsuv_http_t *clt);
 
 #define close_connection(c) close_connection1(c, __FUNCTION__, __LINE__)
 static void close_connection1(tlsuv_http_t *c, const char *src_fn, int src_line);
@@ -164,8 +166,7 @@ static void clt_read_cb(tlsuv_http_t *c, ssize_t nread, const uv_buf_t *buf) {
             // the application ended the request from a callback: cancelling the request or the requests or
             // closing the client closed the connection, and the request is not the active one anymore.
             // The parser is done with it, so it can be released now
-            http_req_free(ar);
-            tlsuv__free(ar);
+            free_req(ar);
             closed = true;
         } else if (ar->state == completed) {
             // the request is done even when what follows its response does not parse:
@@ -176,8 +177,7 @@ static void clt_read_cb(tlsuv_http_t *c, ssize_t nread, const uv_buf_t *buf) {
             keepalive = parsed && c->keepalive && ar->keepalive;
             stop_req_timer(c);
             c->active = NULL;
-            http_req_free(ar);
-            tlsuv__free(ar);
+            free_req(ar);
         } else if (!parsed) {
             CLT_LOG(ERR, "failed to parse HTTP response");
             DUMP_REQ(ERR, ar, "failed to parse HTTP response");
@@ -188,8 +188,7 @@ static void clt_read_cb(tlsuv_http_t *c, ssize_t nread, const uv_buf_t *buf) {
         if (http_req_finish(ar) == 0 && ar->state == completed) {
             stop_req_timer(c);
             c->active = NULL;
-            http_req_free(ar);
-            tlsuv__free(ar);
+            free_req(ar);
         } else {
             DUMP_REQ(ERR, ar, "EOF before request could complete");
             // the server cut the response short; UV_EOF would read as the end of a complete body
@@ -214,18 +213,64 @@ static void clt_read_cb(tlsuv_http_t *c, ssize_t nread, const uv_buf_t *buf) {
     }
 }
 
-static void clear_req_body(tlsuv_http_req_t *req, int code) {
-    struct body_chunk_s *chunk = req->req_body;
-    while(chunk) {
-        struct body_chunk_s *next = chunk->next;
+// A body chunk taken off req_body joins the body_done queue: it is done once its write completes or when it is
+// cancelled, and the callbacks are called from the head of the queue, so the application gets them in the order
+// it gave the chunks, even when a write completes after the response or after the cancel of the chunks behind it.
+static void body_done_add(tlsuv_http_req_t *req, struct body_chunk_s *chunk) {
+    chunk->next = NULL;
+    struct body_chunk_s **tail = (struct body_chunk_s **) &req->body_done;
+    while (*tail) {
+        tail = &(*tail)->next;
+    }
+    *tail = chunk;
+}
+
+// A chunk being written refers to its request: its write callback can run after the response is complete or
+// the connection is closed, so a released request with chunks in the queue is freed after the last callback.
+static void run_body_cbs(tlsuv_http_req_t *req) {
+    // a callback that ends the request comes back here: the callbacks still go in order, from the outer call
+    if (req->body_cbs_held) return;
+    req->body_cbs_held = true;
+
+    struct body_chunk_s *chunk;
+    while ((chunk = req->body_done) != NULL && chunk->done) {
+        req->body_done = chunk->next;
         if (chunk->cb) {
-            chunk->cb(req, chunk->chunk, code);
+            chunk->cb(req, chunk->chunk, chunk->status);
         }
         tlsuv__free(chunk);
+    }
 
+    req->body_cbs_held = false;
+    if (req->released && req->body_done == NULL) {
+        tlsuv_http_t *c = req->client;
+        http_req_free(req);
+        tlsuv__free(req);
+        c->live_reqs--;
+        finish_close(c); // the last request of a closed client
+    }
+}
+
+// the chunks not sent yet are cancelled with `code`
+static void clear_req_body(tlsuv_http_req_t *req, int code) {
+    struct body_chunk_s *chunk = req->req_body;
+    req->req_body = NULL;
+    while (chunk) {
+        struct body_chunk_s *next = chunk->next;
+        chunk->done = true;
+        chunk->status = code;
+        body_done_add(req, chunk);
         chunk = next;
     }
-    req->req_body = NULL;
+    run_body_cbs(req);
+}
+
+// The client is done with the request: the body chunks not sent yet are cancelled (the response can be
+// complete before the whole body is sent), and the request is freed after the callback of its last chunk.
+// The client waits for that before its close callback.
+static void free_req(tlsuv_http_req_t *req) {
+    req->released = true;
+    clear_req_body(req, UV_ECANCELED);
 }
 
 // The parser runs on the request while it calls the application back, so a request that the application ends
@@ -235,8 +280,7 @@ static void release_req(tlsuv_http_req_t *req) {
         req->stopped = true;
         return;
     }
-    http_req_free(req);
-    tlsuv__free(req);
+    free_req(req);
 }
 
 static void fail_active_request(tlsuv_http_t *c, int code, const char *msg) {
@@ -245,6 +289,7 @@ static void fail_active_request(tlsuv_http_t *c, int code, const char *msg) {
     if (req == NULL || req->state == completed) return;
     stop_req_timer(c);
     c->active = NULL;
+    req->resp_ended = true;
 
     if (req->state < headers_received && req->resp_cb != NULL) { // resp_cb has not been called yet
         req->resp.code = code;
@@ -270,6 +315,7 @@ static void fail_all_requests(tlsuv_http_t *c, int code, const char *msg) {
     while (!STAILQ_EMPTY(&queue)) {
         tlsuv_http_req_t *r = STAILQ_FIRST(&queue);
         STAILQ_REMOVE_HEAD(&queue, _next);
+        r->resp_ended = true;
         if (r->resp_cb != NULL) {
             r->resp.code = code;
             http_resp_set_status(&r->resp, msg, msg ? strlen(msg) : 0);
@@ -277,8 +323,7 @@ static void fail_all_requests(tlsuv_http_t *c, int code, const char *msg) {
             uv_unref((uv_handle_t *) &c->proc);
         }
         clear_req_body(r, code);
-        http_req_free(r);
-        tlsuv__free(r);
+        free_req(r);
     }
 
     // app added new requests during error handling
@@ -558,10 +603,9 @@ static void req_write_cb(int status, void *arg) {
 static void req_write_body_cb(int status, void *arg) {
     UM_LOG(VERB, "request body write completed: %d", status);
     struct body_chunk_s *chunk = arg;
-    if (chunk->cb) {
-        chunk->cb(chunk->req, chunk->chunk, status);
-    }
-    tlsuv__free(chunk);
+    chunk->done = true;
+    chunk->status = status;
+    run_body_cbs(chunk->req);
 }
 
 static void chunk_hdr_wcb(int status, void *arg) {
@@ -633,8 +677,11 @@ static void send_body(tlsuv_http_req_t *req) {
         CLT_LOG(ERR, "attempt to send body for inactive request");
     }
 
-    // a write that ends at once calls the chunk callback from clt_write, and the application can end the request
-    // there: the loop stops before it touches the request again
+    // a write can complete (or fail) at once, calling back from clt_write: its chunk callback waits for the end
+    // of the loop, so the application can not end the request while it is being written
+    bool held = req->body_cbs_held;
+    req->body_cbs_held = true;
+
     uv_buf_t buf;
     while (req->req_body != NULL) {
         struct body_chunk_s *b = req->req_body;
@@ -651,6 +698,7 @@ static void send_body(tlsuv_http_req_t *req) {
 
                 buf.base = (char*)b->chunk;
                 buf.len = b->len;
+                body_done_add(req, b);
                 clt_write(c, &buf, req_write_body_cb, b);
                 if (c->active != req) break;
 
@@ -667,12 +715,14 @@ static void send_body(tlsuv_http_req_t *req) {
                 // an empty chunk is not the end of the body and puts nothing on the wire,
                 // writing no bytes only keeps its callback in order
                 buf = uv_buf_init(b->chunk, 0);
+                body_done_add(req, b);
                 clt_write(c, &buf, req_write_body_cb, b);
                 if (c->active != req) break;
             }
         }
         else {
             buf = uv_buf_init(b->chunk, (unsigned int)b->len);
+            body_done_add(req, b);
             clt_write(c, &buf, req_write_body_cb, b);
             if (c->active != req) break;
             if (req->body_sent_size > req->req_body_size) {
@@ -684,6 +734,11 @@ static void send_body(tlsuv_http_req_t *req) {
                 req->state = body_sent;
             }
         }
+    }
+
+    req->body_cbs_held = held;
+    if (!held) {
+        run_body_cbs(req); // can free the request
     }
 }
 
@@ -799,6 +854,33 @@ static void process_requests(uv_idle_t *ar) {
 
 static void on_clt_close(uv_handle_t *h) {
     tlsuv_http_t *clt = h->data;
+    clt->proc_closed = true;
+    finish_close(clt);
+}
+
+// Like a libuv handle, the client calls its close callback last: once its handle is closed and its last request is
+// freed, after the callbacks of the body chunks still being written when it was closed.
+static void finish_close(tlsuv_http_t *clt) {
+    if (!clt->proc_closed) {
+        return;
+    }
+
+    // Requests made after the close (from a callback, also one that comes after the handle is closed) go without
+    // their response callbacks. The close holds a request of its own while it frees them: freeing one comes back here.
+    clt->live_reqs++;
+    if (clt->active) {
+        tlsuv_http_req_t *req = clt->active;
+        clt->active = NULL;
+        free_req(req);
+    }
+    while (!STAILQ_EMPTY(&clt->requests)) {
+        tlsuv_http_req_t *req = STAILQ_FIRST(&clt->requests);
+        STAILQ_REMOVE_HEAD(&clt->requests, _next);
+        free_req(req);
+    }
+    if (--clt->live_reqs > 0) {
+        return;
+    }
     free_http(clt);
     if (clt->close_cb) {
         clt->close_cb(clt);
@@ -991,6 +1073,7 @@ tlsuv_http_req_t *tlsuv_http_req(tlsuv_http_t *clt, const char *method, const ch
     http_req_init(r, method, path);
 
     r->client = clt;
+    clt->live_reqs++;
     r->timeout = clt->request_timeout;
     r->resp_cb = resp_cb;
     r->data = ctx;
@@ -1042,6 +1125,8 @@ int http_req_cancel_err(tlsuv_http_t *clt, tlsuv_http_req_t *req, int error, con
         } else {
             STAILQ_REMOVE(&clt->requests, req, tlsuv_http_req_s, _next);
         }
+
+        req->resp_ended = true;
 
         // once the headers are received the response keeps its status, the error goes to the body callback
         if (req->state < headers_received) {
@@ -1106,8 +1191,9 @@ static bool end_queued(const tlsuv_http_req_t *req) {
 
 void tlsuv_http_req_end(tlsuv_http_req_t *req) {
     if (req->req_chunked) {
-        // the body ends once: ignore a repeated call, and one that comes after the body was sent
-        if (req->state > headers_sent || end_queued(req)) {
+        // the body ends once: ignore a repeated call, one that comes after the body was sent,
+        // and one for a request whose response is over
+        if (req->released || req->resp_ended || req->state > headers_sent || end_queued(req)) {
             return;
         }
 
@@ -1142,7 +1228,8 @@ int tlsuv_http_req_data(tlsuv_http_req_t *req, const char *body, size_t bodylen,
         return UV_EINVAL;
     }
 
-    if (req->state > headers_sent || end_queued(req)) {
+    // the response is over (complete, failed or cancelled): the request only waits for the callbacks of its chunks
+    if (req->released || req->resp_ended || req->state > headers_sent || end_queued(req)) {
         return UV_EINVAL;
     }
 
@@ -1173,19 +1260,6 @@ static void free_http(tlsuv_http_t *clt) {
     free_hdr_list(&clt->headers);
     tlsuv__free(clt->host);
     if (clt->prefix) tlsuv__free(clt->prefix);
-
-    if (clt->active) {
-        http_req_free(clt->active);
-        tlsuv__free(clt->active);
-        clt->active = NULL;
-    }
-
-    while (!STAILQ_EMPTY(&clt->requests)) {
-        tlsuv_http_req_t *req = STAILQ_FIRST(&clt->requests);
-        STAILQ_REMOVE_HEAD(&clt->requests, _next);
-        http_req_free(req);
-        tlsuv__free(req);
-    }
 
     if (clt->src) {
         tlsuv_tls_link_free(&clt->tls_link);

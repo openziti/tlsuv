@@ -314,7 +314,8 @@ TEST_CASE("body chunk write that fails at once", "[http]") {
     CHECK(ctx.resp_code < 0);
 }
 
-// a chunk callback that cancels its request when the write fails at once: the client stops sending the body
+// a chunk callback that cancels its request when the write fails at once: the chunk callbacks wait for the end of
+// the loop that sends the body, so the second chunk has failed to write too before the first callback runs
 TEST_CASE("chunk callback that cancels its request when the write fails at once", "[http]") {
     auto chunked = GENERATE(false, true);
     INFO((chunked ? "chunked body" : "body with Content-Length"));
@@ -358,7 +359,7 @@ TEST_CASE("chunk callback that cancels its request when the write fails at once"
 
     test.run(UNTIL(ctx.body_cbs.size() == 2 && ctx.resp_code != 0));
 
-    CHECK(ctx.body_cbs == std::vector<ssize_t>{UV_EPIPE, UV_ECANCELED});
+    CHECK(ctx.body_cbs == std::vector<ssize_t>{UV_EPIPE, UV_EPIPE});
     CHECK(ctx.resp_code == UV_ECANCELED);
 }
 
@@ -507,6 +508,162 @@ TEST_CASE("body chunk write over a src that calls back from a write it fails", "
 
     // each write ends once (ASan reports a second free of its request)
     CHECK(ctx.body_cbs == std::vector<ssize_t>{UV_EPIPE});
+}
+
+// A src that writes the request headers, then holds every write after them until its link is closed, like a
+// transport that can not write the body: closing completes the held writes with UV_ECANCELED. With `delay`, it calls
+// them back a moment after the close, the way a transport can call back after the client's handle is closed.
+struct held_write_src : tcp_src {
+    tlsuv_src_connect_cb http_cb;
+    void *http_ctx;
+    bool delay;
+    bool first_written;
+    uv_link_t hold;
+    struct held_write {
+        uv_link_t *source;
+        uv_link_write_cb cb;
+        void *arg;
+    };
+    std::vector<held_write> held;
+};
+
+static int held_link_write(uv_link_t *link, uv_link_t *source, const uv_buf_t bufs[], unsigned int nbufs,
+                           uv_stream_t *send_handle, uv_link_write_cb cb, void *arg) {
+    auto src = (held_write_src *) link->data;
+    if (!src->first_written) {
+        src->first_written = true;
+        return uv_link_propagate_write(link->parent, source, bufs, nbufs, send_handle, cb, arg);
+    }
+    src->held.push_back({source, cb, arg});
+    return 0;
+}
+
+static void cancel_held_writes(std::vector<held_write_src::held_write> *held) {
+    for (auto &w : *held) {
+        w.cb(w.source, UV_ECANCELED, w.arg);
+    }
+    delete held;
+}
+
+static void held_link_close(uv_link_t *link, uv_link_t *source, uv_link_close_cb cb) {
+    auto src = (held_write_src *) link->data;
+    auto held = new std::vector<held_write_src::held_write>(std::move(src->held));
+    src->held.clear();
+    if (!src->delay) {
+        cancel_held_writes(held);
+        cb(source);
+        return;
+    }
+    cb(source);
+    auto t = new uv_timer_t;
+    uv_timer_init(src->loop, t);
+    t->data = held;
+    uv_timer_start(t, [](uv_timer_t *t) {
+        cancel_held_writes((std::vector<held_write_src::held_write> *) t->data);
+        uv_close((uv_handle_t *) t, [](uv_handle_t *h) { delete (uv_timer_t *) h; });
+    }, 20, 0);
+}
+
+static const uv_link_methods_t held_link_methods = {
+    .read_start = uv_link_default_read_start,
+    .read_stop = uv_link_default_read_stop,
+    .write = held_link_write,
+    .try_write = uv_link_default_try_write,
+    .shutdown = uv_link_default_shutdown,
+    .close = held_link_close,
+    .alloc_cb_override = uv_link_default_alloc_cb_override,
+    .read_cb_override = uv_link_default_read_cb_override,
+};
+
+static int held_write_src_connect(tlsuv_src_t *sl, const char *host, const char *port,
+                                  tlsuv_src_connect_cb cb, void *ctx) {
+    auto src = (held_write_src *) sl;
+    src->http_cb = cb;
+    src->http_ctx = ctx;
+    return tcp_src_connect(sl, host, port, [](tlsuv_src_t *sl, int status, void *) {
+        auto src = (held_write_src *) sl;
+        if (status == 0) {
+            uv_link_init(&src->hold, &held_link_methods);
+            src->hold.data = src;
+            uv_link_chain((uv_link_t *) &src->source, &src->hold);
+            src->link = &src->hold;
+        }
+        src->http_cb(sl, status, src->http_ctx);
+    }, nullptr);
+}
+
+// The client is closed while a body write is in flight. Like a libuv handle, the client calls its close callback
+// last: after the end of the response, and after the callback of the chunk, which the close of the connection ends,
+// also when the transport reports the write after the client's handle is closed.
+// Directly over TCP, the write waits for a server that stopped reading; a custom src holds it.
+TEST_CASE("close the client with a body write in flight", "[http]") {
+    enum class via { direct, src, delayed_src };
+    auto how = GENERATE(via::direct, via::src, via::delayed_src);
+    static const char *const names[] = {"direct", "custom src", "custom src with delayed write callbacks"};
+    INFO(names[(int) how]);
+
+    UvLoopTest test;
+    canned_server server(test.loop, "", ""); // no reply
+    server.keep_open = true;
+    server.stop_reading = true;
+
+    held_write_src src{};
+    src.loop = test.loop;
+    src.connect = held_write_src_connect;
+    src.delay = how == via::delayed_src;
+    src.release = tcp_src_release;
+    src.cancel = [](tlsuv_src_t *) {};
+
+    struct ctx_s {
+        tlsuv_http_t *clt;
+        std::vector<std::string> events;
+    } ctx;
+
+    // directly over TCP, more than the socket buffers of both ends hold
+    static std::vector<char> body(64 * 1024 * 1024, 'x');
+
+    tlsuv_http_t clt{};
+    ctx.clt = &clt;
+    clt.data = &ctx;
+    if (how != via::direct) {
+        tlsuv_http_init_with_src(test.loop, &clt, server.url("http").c_str(), (tlsuv_src_t *) &src);
+    } else {
+        tlsuv_http_init(test.loop, &clt, server.url("http").c_str());
+    }
+    tlsuv_http_req_t *req = tlsuv_http_req(&clt, "POST", "/upload", [](tlsuv_http_resp_t *resp, void *data) {
+        auto c = static_cast<ctx_s *>(data);
+        c->events.push_back("response end " + std::to_string(resp->code));
+        // a request made while the client closes goes without its callbacks, and does not hold up the close
+        tlsuv_http_req(c->clt, "GET", "/retry", [](tlsuv_http_resp_t *resp, void *data) {
+            static_cast<ctx_s *>(data)->events.push_back("retry " + std::to_string(resp->code));
+        }, c);
+    }, &ctx);
+    tlsuv_http_req_data(req, body.data(), body.size(), [](tlsuv_http_req_t *req, char *, ssize_t status) {
+        static_cast<ctx_s *>(req->data)->events.push_back(status < 0 ? "body failed" : "body written");
+    });
+    bool closed = false;
+    DEFER {
+        if (!closed) tlsuv_http_close(&clt, nullptr);
+        server.close();
+        test.drain();
+    };
+
+    // the whole body is given to the transport, which can not write it
+    test.run(UNTIL(req->state >= body_sent && server.reading_stopped != nullptr));
+
+    tlsuv_http_close(&clt, [](tlsuv_http_t *clt) {
+        static_cast<ctx_s *>(clt->data)->events.emplace_back("close");
+    });
+    closed = true;
+    test.run(UNTIL(ctx.events.size() == 3));
+    test.run(1);
+
+#if defined(_WIN32)
+    if (how == via::direct && ctx.events.front() == "body written") {
+        SKIP("the socket took the whole body: no write was in flight");
+    }
+#endif
+    CHECK(ctx.events == std::vector<std::string>{"response end " + std::to_string(UV_ECANCELED), "body failed", "close"});
 }
 
 // an empty chunk has nothing to write, its callback still has to run after those of the chunks before it,

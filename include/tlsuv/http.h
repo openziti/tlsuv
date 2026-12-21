@@ -128,6 +128,14 @@ struct tlsuv_http_req_s {
     bool parsing;
     // internal: the application ended this request from a callback while it was parsing
     bool stopped;
+    // internal: body chunks taken off req_body, written or cancelled, waiting for their callback, in order
+    void *body_done;
+    // internal: the client is done with this request, the last body chunk callback frees it
+    bool released;
+    // internal: the body chunk callbacks wait: they are being called, or the client is writing the body
+    bool body_cbs_held;
+    // internal: the response is over (complete, failed or cancelled): the request takes no more body
+    bool resp_ended;
     long timeout;
 
     bool req_chunked;
@@ -194,6 +202,10 @@ struct tlsuv_http_s {
 
     void *data;
     tlsuv_http_close_cb close_cb;
+    // internal: requests not freed yet; each is freed after its last callback, and close_cb waits for them
+    unsigned live_reqs;
+    // internal: the client's handle is closed, close_cb comes once its last request is freed
+    bool proc_closed;
 };
 
 typedef struct tlsuv_http_pair {
@@ -339,7 +351,9 @@ void tlsuv_http_header(tlsuv_http_t *clt, const char *name, const char *value);
  * Can be called from any callback of a request. A request that is not complete yet is cancelled, see
  * #tlsuv_http_cancel_all.
  * @param clt
- * @param close_cb callback called after client is closed and all resources released. May be NULL.
+ * @param close_cb callback called last, after the callbacks of all the client's requests (a body chunk still
+ *        being written gets its callback when the connection closes) and after all resources are released.
+ *        The client must stay valid until then. May be NULL.
  * @return 0 or error code
  */
 int tlsuv_http_close(tlsuv_http_t *clt, tlsuv_http_close_cb close_cb);
@@ -380,8 +394,12 @@ int tlsuv_http_req_timeout(tlsuv_http_req_t* req, long millis);
 /**
  * Write request body. Could be called multiple times.
  *
- * `body` is not copied, it has to stay valid until `cb` is called. `cb` is called when the chunk
- * has been written, or with an error status if the request fails first.
+ * `body` is not copied, it has to stay valid until `cb` is called. `cb` is called once for each chunk, in the
+ * order the chunks were given: with the status of the write, or with `UV_ECANCELED` if the request ends before the
+ * chunk is sent (it is cancelled or fails, its client is closed, or the response is complete first).
+ * A chunk being written when the request ends gets its callback after the request's last response callback. All of
+ * them come before the client's close callback (see tlsuv_http_close()). Once the response is over the request
+ * takes no more body.
  *
  * An empty chunk (`bodylen` of 0) is allowed: nothing is written for it, and with
  * `Transfer-Encoding: chunked` it does not end the body (use `tlsuv_http_req_end()`), but `cb` is still called.
@@ -391,7 +409,7 @@ int tlsuv_http_req_timeout(tlsuv_http_req_t* req, long millis);
  * @param bodylen
  * @param cb
  * @return 0 for success, or `UV_EINVAL` if the request method does not take a body,
- *         or its body was already sent or ended
+ *         its body was already sent or ended, or the request was cancelled, failed or completed
  * @see tlsuv_http_req_end
  */
 int tlsuv_http_req_data(tlsuv_http_req_t *req, const char *body, size_t bodylen, tlsuv_http_body_cb cb);

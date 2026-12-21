@@ -73,7 +73,8 @@ typedef void (*tlsuv_src_release_t)(tlsuv_src_t *sl);
  *   callback. For the next connection the source provides a usable `link` again.
  *   Writes follow uv_write(): a write method that returns an error does not call its callback, and one that
  *   returns 0 calls it once. Closing `link` must complete the writes still pending, with an error if they were not
- *   written, even after its close callback.
+ *   written, even after its close callback: the HTTP client calls the callbacks of the request body chunks being
+ *   written, and its own close callback, only when they are done.
  *
  * cancel(src)
  *   The HTTP client calls it when its connect timeout expired (the requests have been failed already), and again
