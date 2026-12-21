@@ -157,6 +157,7 @@ static tls_context openssl_context_api = {
     .set_cert_verify = tls_set_cert_verify,
     .parse_pkcs7_certs = parse_pkcs7_certs,
     .generate_key = gen_key,
+    .generate_key_ex = gen_key_ex,
     .load_key = load_key,
     // no PKCS11 support in the BoringSSL backend;
     // keychain hooks are set per context, see new_boringssl_ctx()
@@ -487,6 +488,31 @@ static void init_ssl_context(struct openssl_ctx* c) {
     set_ca_bundle((tls_context*)c, NULL, 0);
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
     SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
+
+    // BoringSSL signs with ECDSA P-521, Ed25519 and ML-DSA but does not accept them from
+    // the peer by default: its default verify list, plus those (as the OpenSSL backend does).
+    // require_fips() replaces this list with the approved one.
+    static const uint16_t verify_algs[] = {
+        SSL_SIGN_ECDSA_SECP256R1_SHA256,
+        SSL_SIGN_RSA_PSS_RSAE_SHA256,
+        SSL_SIGN_RSA_PKCS1_SHA256,
+        SSL_SIGN_ECDSA_SECP384R1_SHA384,
+        SSL_SIGN_RSA_PSS_RSAE_SHA384,
+        SSL_SIGN_RSA_PKCS1_SHA384,
+        SSL_SIGN_RSA_PSS_RSAE_SHA512,
+        SSL_SIGN_ECDSA_SECP521R1_SHA512,
+        SSL_SIGN_RSA_PKCS1_SHA512,
+        SSL_SIGN_ED25519,
+#if defined(SSL_SIGN_ML_DSA_44) // BoringSSL 2026-08 and later
+        SSL_SIGN_ML_DSA_44,
+        SSL_SIGN_ML_DSA_65,
+        SSL_SIGN_ML_DSA_87,
+#endif
+        SSL_SIGN_RSA_PKCS1_SHA1,
+    };
+    if (SSL_CTX_set_verify_algorithm_prefs(ctx, verify_algs, sizeof(verify_algs) / sizeof(verify_algs[0])) != 1) {
+        UM_LOG(WARN, "failed to set the accepted signature algorithms: %s", tls_error(ERR_get_error()));
+    }
 
     char* tls_debug = getenv("TLS_DEBUG");
     if (tls_debug) {

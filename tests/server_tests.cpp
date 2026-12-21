@@ -782,6 +782,61 @@ TEST_CASE("server engine with RSA keychain key signs RSA-PSS", "[engine][server]
 }
 #endif
 
+#ifdef TEST_HAVE_OPENSSL_API
+// a generated key of `type` with a certificate for it (issued by a throwaway EC key)
+static void set_generated_identity(tls_ctx_holder &h, enum tlsuv_key_type type, const char *cn) {
+    REQUIRE(h.tls->generate_key_ex(&h.key, type) == 0);
+    char *pem = nullptr;
+    size_t pemlen = 0;
+    REQUIRE(h.tls->generate_csr_to_pem(h.key, &pem, &pemlen, "CN", cn, NULL) == 0);
+    std::string cert_pem = cert_from_csr(std::string(pem, pemlen));
+    free(pem);
+    REQUIRE(!cert_pem.empty());
+    REQUIRE(h.tls->load_cert(&h.cert, cert_pem.data(), cert_pem.size()) == 0);
+    REQUIRE(h.tls->set_own_cert(h.tls, h.key, h.cert) == 0);
+}
+
+// no #if inside GENERATE(): MSVC rejects directives in macro arguments
+static const enum tlsuv_key_type identity_key_types[] = {
+    TLSUV_KEY_EC_P256, TLSUV_KEY_EC_P384, TLSUV_KEY_EC_P521, TLSUV_KEY_ED25519,
+#if defined(TEST_openssl) || defined(EVP_PKEY_ML_DSA_44)
+    TLSUV_KEY_ML_DSA_44, TLSUV_KEY_ML_DSA_65, TLSUV_KEY_ML_DSA_87,
+#endif
+};
+
+// every type generate_key_ex() makes works as either peer's identity; the certificates
+// chain to nothing, so both sides accept any peer certificate
+TEST_CASE("generated keys as client and server identity", "[engine][server]") {
+    auto type = GENERATE(from_range(identity_key_types));
+    INFO("key type " << type);
+    auto accept_any = [](const tlsuv_certificate_s *, void *) { return 0; };
+
+    tls_ctx_holder srv(nullptr);
+    SKIP_UNLESS_SERVER_SUPPORTED(srv);
+    tls_ctx_holder clt(nullptr);
+    clt.tls->set_cert_verify(clt.tls, accept_any, nullptr);
+
+    SECTION("client certificate") {
+        srv.set_identity();
+        srv.tls->set_cert_verify(srv.tls, accept_any, nullptr);
+        set_generated_identity(clt, type, "generated-client");
+
+        engine_holder srv_eng(srv.tls->new_server_engine(srv.tls));
+        engine_holder clt_eng(clt.tls->new_engine(clt.tls, test_host));
+        auto t = make_mem();
+        t->attach(clt_eng, srv_eng);
+        REQUIRE(do_handshake(clt_eng, srv_eng));
+        check_peer_cn(srv_eng, "CN=generated-client");
+        check_transfer(clt_eng, srv_eng, "generated");
+    }
+
+    SECTION("server certificate") {
+        set_generated_identity(srv, type, "localhost");
+        CHECK(handshake_succeeds(clt.tls, srv.tls));
+    }
+}
+#endif
+
 TEST_CASE("minimum TLS version", "[engine][server]") {
     // no CA bundle: a server with one requires client certificates
     tls_ctx_holder srv(nullptr);
