@@ -34,6 +34,7 @@ void pub_key_init(struct pub_key_s *pubkey);
 void priv_key_init(struct priv_key_s *privkey);
 
 int gen_key(tlsuv_private_key_t *key);
+int gen_ec_key(tlsuv_private_key_t *key, mbedtls_ecp_group_id curve);
 int load_key(tlsuv_private_key_t *key, const char* keydata, size_t keydatalen);
 int load_key_p11(tlsuv_private_key_t *key, const char *lib, const char *slot, const char *pin, const char *id, const char *label);
 

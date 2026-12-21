@@ -248,8 +248,7 @@ static const char* tls_strerror(long code) {
 
 // --------------------------------------------------------------------- keys
 
-static int gen_key(tlsuv_private_key_t* key_ref) {
-    int32_t bits = 384; // P-384
+static int gen_ec_key(tlsuv_private_key_t* key_ref, int32_t bits) {
     CFNumberRef size = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bits);
 
     CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
@@ -275,6 +274,10 @@ static int gen_key(tlsuv_private_key_t* key_ref) {
     pk->key_type = APPLESEC_KEY_EC;
     *key_ref = &pk->api;
     return 0;
+}
+
+static int gen_key(tlsuv_private_key_t* key_ref) {
+    return gen_ec_key(key_ref, 384); // P-384
 }
 
 // standard-alphabet base64. src/base64.c cannot be used here: its table is
@@ -1136,11 +1139,31 @@ static int privkey_sign(struct tlsuv_private_key_s* pk, enum hash_algo algo,
     return 0;
 }
 
+static int ec_key_bits(SecKeyRef key);
+
+// Security.framework keys are RSA or EC on the NIST curves: the size names the curve
+static enum tlsuv_key_type privkey_type(tlsuv_private_key_t pk) {
+    struct applesec_priv_key* key = container_of(pk, struct applesec_priv_key, api);
+    enum applesec_key_type type = key->key_type != APPLESEC_KEY_UNKNOWN ? key->key_type : key_type_of(key->key);
+    switch (type) {
+    case APPLESEC_KEY_RSA: return TLSUV_KEY_RSA;
+    case APPLESEC_KEY_EC:
+        switch (ec_key_bits(key->key)) {
+        case 256: return TLSUV_KEY_EC_P256;
+        case 384: return TLSUV_KEY_EC_P384;
+        case 521: return TLSUV_KEY_EC_P521;
+        default: return TLSUV_KEY_UNKNOWN;
+        }
+    default: return TLSUV_KEY_UNKNOWN;
+    }
+}
+
 static struct tlsuv_private_key_s sec_key_api = {
     .free = privkey_free,
     .to_pem = privkey_to_pem,
     .pubkey = privkey_pubkey,
     .sign = privkey_sign,
+    .key_type = privkey_type,
     // PKCS#11/keychain only
     .get_certificate = NULL,
     .store_certificate = NULL,
@@ -1918,6 +1941,9 @@ static int generate_csr(tlsuv_private_key_t pk, char** pem, size_t* pemlen, ...)
     if (key->key_type == APPLESEC_KEY_EC && ec_key_bits(key->key) == 384) {
         sig_alg = kSecKeyAlgorithmECDSASignatureMessageX962SHA384;
         der_put_oid(&alg, "1.2.840.10045.4.3.3"); // ecdsa-with-SHA384, no parameters
+    } else if (key->key_type == APPLESEC_KEY_EC && ec_key_bits(key->key) == 521) {
+        sig_alg = kSecKeyAlgorithmECDSASignatureMessageX962SHA512;
+        der_put_oid(&alg, "1.2.840.10045.4.3.4"); // ecdsa-with-SHA512, no parameters
     } else if (key->key_type == APPLESEC_KEY_EC) {
         sig_alg = kSecKeyAlgorithmECDSASignatureMessageX962SHA256;
         der_put_oid(&alg, "1.2.840.10045.4.3.2"); // ecdsa-with-SHA256, no parameters
@@ -1979,6 +2005,19 @@ done:
 
 // ---------------------------------------------------------------------------
 
+// NIST curves only on this backend (see tls_context_s::generate_key_ex())
+static int gen_key_ex(tlsuv_private_key_t *key, enum tlsuv_key_type type) {
+    *key = NULL;
+    switch (type) {
+        case TLSUV_KEY_EC_P256: return gen_ec_key(key, 256);
+        case TLSUV_KEY_EC_P384: return gen_ec_key(key, 384);
+        case TLSUV_KEY_EC_P521: return gen_ec_key(key, 521);
+        default:
+            UM_LOG(WARN, "key type[%d] is not supported", (int) type);
+            return -1;
+    }
+}
+
 static tls_context ctx_api = {
     .version = tls_lib_version,
     .strerror = tls_strerror,
@@ -1990,6 +2029,7 @@ static tls_context ctx_api = {
     .set_cert_verify = tls_set_cert_verify,
     .parse_pkcs7_certs = parse_pkcs7_certs,
     .generate_key = gen_key,
+    .generate_key_ex = gen_key_ex,
     .load_key = load_key,
     .load_cert = load_cert,
     .fips_status = tls_fips_status,

@@ -416,8 +416,8 @@ static const char* get_obj_id(const char *id) {
     return NULL;
 }
 
-// RSA keys sign with RSA and SHA-256; ECDSA P-384 is paired with SHA-384,
-// every other EC key keeps SHA-256
+// RSA keys sign with RSA and SHA-256; ECDSA P-384 is paired with SHA-384 and
+// P-521 with SHA-512, every other EC key keeps SHA-256
 static LPSTR csr_signature_oid(NCRYPT_KEY_HANDLE key) {
     DWORD len = 0;
     WCHAR group[16] = {};
@@ -427,9 +427,9 @@ static LPSTR csr_signature_oid(NCRYPT_KEY_HANDLE key) {
     }
 
     DWORD bits = 0;
-    if (NCryptGetProperty(key, NCRYPT_LENGTH_PROPERTY, (PBYTE)&bits, sizeof(bits), &len, 0) == ERROR_SUCCESS &&
-        bits == 384) {
-        return (LPSTR)szOID_ECDSA_SHA384;
+    if (NCryptGetProperty(key, NCRYPT_LENGTH_PROPERTY, (PBYTE)&bits, sizeof(bits), &len, 0) == ERROR_SUCCESS) {
+        if (bits == 384) return (LPSTR)szOID_ECDSA_SHA384;
+        if (bits == 521) return (LPSTR)szOID_ECDSA_SHA512;
     }
     return (LPSTR)szOID_ECDSA_SHA256;
 }
@@ -524,6 +524,19 @@ static tlsuv_engine_t new_win32_server(tls_context* ctx) {
         c->fips_required);
 }
 
+// NIST curves only on this backend (see tls_context_s::generate_key_ex())
+static int gen_key_ex(tlsuv_private_key_t *key, enum tlsuv_key_type type) {
+    *key = NULL;
+    switch (type) {
+        case TLSUV_KEY_EC_P256: return win32crypto_generate_ec_key(key, BCRYPT_ECDSA_P256_ALGORITHM);
+        case TLSUV_KEY_EC_P384: return win32crypto_generate_ec_key(key, BCRYPT_ECDSA_P384_ALGORITHM);
+        case TLSUV_KEY_EC_P521: return win32crypto_generate_ec_key(key, BCRYPT_ECDSA_P521_ALGORITHM);
+        default:
+            UM_LOG(WARN, "key type[%d] is not supported", (int) type);
+            return -1;
+    }
+}
+
 static tls_context win32tls_context_api = {
         .version = tls_lib_version,
         .fips_status = tls_fips_status,
@@ -540,6 +553,7 @@ static tls_context win32tls_context_api = {
 //        .verify_signature =  tls_verify_signature,
         .parse_pkcs7_certs = parse_pkcs7_certs,
         .generate_key = win32crypto_generate_key,
+        .generate_key_ex = gen_key_ex,
         .load_key = win32crypto_load_key,
 //        .load_pkcs11_key = load_pkcs11_key,
 //        .generate_pkcs11_key = gen_pkcs11_key,

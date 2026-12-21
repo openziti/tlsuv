@@ -49,6 +49,23 @@ enum hash_algo {
     hash_NONE,
 };
 
+/**
+ * Private key algorithm, for tls_context_s::generate_key_ex() and
+ * tlsuv_private_key_s::key_type().
+ */
+enum tlsuv_key_type {
+    TLSUV_KEY_UNKNOWN = 0, /* none of the types below */
+    TLSUV_KEY_EC_P256,
+    TLSUV_KEY_EC_P384,
+    TLSUV_KEY_EC_P521,
+    TLSUV_KEY_RSA,
+    TLSUV_KEY_ED25519,
+    /* ML-DSA (FIPS 204): signs with hash_NONE */
+    TLSUV_KEY_ML_DSA_44,
+    TLSUV_KEY_ML_DSA_65,
+    TLSUV_KEY_ML_DSA_87,
+};
+
 #ifdef _WIN32
 
 #ifndef _WIN32_WINNT
@@ -232,7 +249,12 @@ typedef struct tlsuv_private_key_s *tlsuv_private_key_t;
     struct tlsuv_public_key_s *(*pubkey)(struct tlsuv_private_key_s * privkey);      \
     int (*to_pem)(struct tlsuv_private_key_s * privkey, char **pem, size_t *pemlen); \
     int (*get_certificate)(struct tlsuv_private_key_s * privkey, tlsuv_certificate_t * cert);   \
-    int (*store_certificate)(struct tlsuv_private_key_s *privkey, tlsuv_certificate_t cert);
+    int (*store_certificate)(struct tlsuv_private_key_s *privkey, tlsuv_certificate_t cert);   \
+    /* algorithm of the key; TLSUV_KEY_UNKNOWN for a key of a type the backend    \
+     * does not support (e.g. ML-DSA outside OpenSSL/BoringSSL) or that is not   \
+     * listed in enum tlsuv_key_type. Never NULL in the in-tree backends; keys    \
+     * from a set_default_tls_impl() factory may leave it NULL */                 \
+    enum tlsuv_key_type (*key_type)(struct tlsuv_private_key_s * privkey);
 
 struct tlsuv_public_key_s {
     TLSUV_PUBKEY_API
@@ -505,6 +527,32 @@ struct tls_context_s {
      * @return the same value fips_status() reports for this context
      */
     enum tls_fips_status (*require_fips)(tls_context *ctx);
+
+    /**
+     * generate private key of the given type.
+     *
+     * Every backend generates EC keys on the NIST curves: [TLSUV_KEY_EC_P256],
+     * [TLSUV_KEY_EC_P384] (the same key as generate_key()) and [TLSUV_KEY_EC_P521].
+     * [TLSUV_KEY_ED25519] needs the OpenSSL or BoringSSL backend.
+     * ML-DSA ([TLSUV_KEY_ML_DSA_44], [TLSUV_KEY_ML_DSA_65], [TLSUV_KEY_ML_DSA_87]) needs
+     * the OpenSSL backend running on OpenSSL 3.5 or later, or BoringSSL 2026-08 or later.
+     * [TLSUV_KEY_RSA], and types the backend lacks, are refused.
+     *
+     * CSRs from generate_csr_to_pem() are signed with SHA-256 for P-256, SHA-384 for P-384,
+     * SHA-512 for P-521, and with no digest for Ed25519 and ML-DSA keys, which sign with
+     * hash_NONE. ML-DSA keys only work in TLS 1.3 handshakes (TLS 1.2 has no ML-DSA
+     * signature scheme). Of these types, require_fips() admits only P-256 and P-384 keys
+     * in handshakes, as far as the backend restricts signature algorithms.
+     *
+     * Never NULL in the in-tree backends; contexts created by a factory installed with
+     * set_default_tls_impl() may leave it NULL, so check before calling.
+     *
+     * caller releases the key with (*pk)->free(*pk)
+     * @param pk (out) address where tls_private_key handle will be stored.
+     * @param type key algorithm
+     * @returns 0 on success, or error code (non-zero) if the type is not supported
+     */
+    int (*generate_key_ex)(tlsuv_private_key_t *pk, enum tlsuv_key_type type);
 };
 
 typedef tls_context *(*tls_context_factory)(void);

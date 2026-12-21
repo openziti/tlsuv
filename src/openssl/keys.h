@@ -41,6 +41,7 @@ void pub_key_init(struct pub_key_s *pubkey);
 void cert_init(struct cert_s *c);
 
 int gen_key(tlsuv_private_key_t *key);
+int gen_key_ex(tlsuv_private_key_t *key, enum tlsuv_key_type type);
 int load_key(tlsuv_private_key_t *key, const char* keydata, size_t keydatalen);
 int gen_pkcs11_key(tlsuv_private_key_t *pk, const char *pkcs11driver, const char *slot, const char *pin, const char *label);
 int load_pkcs11_key(tlsuv_private_key_t *k, const char *lib, const char *slot, const char *pin, const char *id, const char *label);

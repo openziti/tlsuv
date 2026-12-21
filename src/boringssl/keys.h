@@ -42,6 +42,7 @@ void pub_key_init(struct pub_key_s* pubkey);
 void cert_init(struct cert_s* c);
 
 int gen_key(tlsuv_private_key_t * key);
+int gen_key_ex(tlsuv_private_key_t * key, enum tlsuv_key_type type);
 int load_key(tlsuv_private_key_t* key, const char* keydata, size_t keydatalen);
 
 // wraps `pkey` (takes ownership) in a private key object
@@ -71,7 +72,8 @@ int keychain_sign_digest_pss(EVP_PKEY* pkey, const EVP_MD* md, const uint8_t* di
                              uint8_t* sig, size_t* siglen);
 
 // Digest a certificate request for `pkey` is signed with: SHA-384 for an ECDSA
-// P-384 key (the NSA CNSA pair), SHA-256 for every other key.
+// P-384 key (the NSA CNSA pair), SHA-512 for P-521, none (NULL) for a key that
+// signs the message itself (Ed25519, ML-DSA), SHA-256 for every other key.
 const EVP_MD* csr_digest(EVP_PKEY* pkey);
 
 // Signs (see csr_digest()) and completes a certificate request made for a keychain key.

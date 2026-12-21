@@ -42,11 +42,14 @@ static int privkey_to_pem(tlsuv_private_key_t pk, char **pem, size_t *pemlen);
 static int privkey_sign(tlsuv_private_key_t pk, enum hash_algo md,
                         const char *data, size_t datalen, char *sig, size_t *siglen);
 
+static enum tlsuv_key_type privkey_type(tlsuv_private_key_t pk);
+
 static struct priv_key_s PRIV_KEY_API = {
         .free = privkey_free,
         .to_pem = privkey_to_pem,
         .pubkey = privkey_pubkey,
         .sign = privkey_sign,
+        .key_type = privkey_type,
 };
 
 void pub_key_init(struct pub_key_s *pubkey) {
@@ -243,11 +246,40 @@ int load_key(tlsuv_private_key_t *key, const char* keydata, size_t keydatalen) {
 
 
 int gen_key(tlsuv_private_key_t *key) {
+    return gen_ec_key(key, MBEDTLS_ECP_DP_SECP384R1);
+}
+
+static enum tlsuv_key_type privkey_type(tlsuv_private_key_t k) {
+    const mbedtls_pk_context *pk = &((struct priv_key_s *) k)->pkey;
+    switch (mbedtls_pk_get_type(pk)) {
+        case MBEDTLS_PK_RSA: return TLSUV_KEY_RSA;
+        case MBEDTLS_PK_ECKEY:
+        case MBEDTLS_PK_ECDSA:
+#if MBEDTLS_VERSION_NUMBER >= 0x03060000
+            switch (mbedtls_ecp_keypair_get_group_id(mbedtls_pk_ec(*pk))) {
+                case MBEDTLS_ECP_DP_SECP256R1: return TLSUV_KEY_EC_P256;
+                case MBEDTLS_ECP_DP_SECP384R1: return TLSUV_KEY_EC_P384;
+                case MBEDTLS_ECP_DP_SECP521R1: return TLSUV_KEY_EC_P521;
+                default: return TLSUV_KEY_UNKNOWN;
+            }
+#else
+            // no group accessor before 3.6: go by size
+            switch (mbedtls_pk_get_bitlen(pk)) {
+                case 256: return TLSUV_KEY_EC_P256;
+                case 384: return TLSUV_KEY_EC_P384;
+                case 521: return TLSUV_KEY_EC_P521;
+                default: return TLSUV_KEY_UNKNOWN;
+            }
+#endif
+        default: return TLSUV_KEY_UNKNOWN;
+    }
+}
+
+int gen_ec_key(tlsuv_private_key_t *key, mbedtls_ecp_group_id ec_curve) {
     int ret;
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context ctr_drbg;
     const char *pers = "gen_key";
-    mbedtls_ecp_group_id ec_curve = MBEDTLS_ECP_DP_SECP384R1;
     mbedtls_pk_type_t pk_type = MBEDTLS_PK_ECKEY;
 
     struct priv_key_s *private_key = tlsuv__calloc(1, sizeof(struct priv_key_s));
