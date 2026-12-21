@@ -102,8 +102,10 @@ int tlsuv_websocket_connect(uv_connect_t *req, tlsuv_websocket_t *ws, const char
  * @param req write request
  * @param ws websocket
  * @param buf data
- * @param cb callback called after write operation is completed or failed
- * @return error code
+ * @param cb callback called once, after the write is completed or failed. Like uv_write(), it is not called when
+ *        this returns an error.
+ * @return 0, or an error, and then `cb` is not called: `UV_ECONNRESET` for a closed websocket, `UV_ENOTCONN`
+ *         before it is connected, or the error of a write that failed at once
  */
 int tlsuv_websocket_write(uv_write_t *req, tlsuv_websocket_t *ws, uv_buf_t *buf, uv_write_cb cb);
 

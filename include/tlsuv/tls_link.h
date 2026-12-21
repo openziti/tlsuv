@@ -49,8 +49,12 @@ struct tls_link_s {
  *
  * If the engine is freed before the link, clear tls->engine first:
  * tlsuv_tls_link_free() detaches itself from the engine it still references.
+ *
+ * Writes through the link follow uv_write(): one that fails at once (the engine can not encrypt it) returns the
+ * error (UV_ECONNABORTED, or UV_EAGAIN) and does not call its callback.
  */
 int tlsuv_tls_link_init(tls_link_t *tls, uv_loop_t *loop, tlsuv_engine_t engine, tls_handshake_cb cb);
+
 void tlsuv_tls_link_free(tls_link_t *tls);
 
 #ifdef __cplusplus

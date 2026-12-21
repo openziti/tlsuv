@@ -324,6 +324,7 @@ static std::string bytes(std::initializer_list<int> l) {
 
 struct frame_peer {
     tlsuv_websocket_t ws{};
+    uv_tcp_t stream{}; // the handle the transport reports its writes on, as for a tcp transport
     std::vector<std::string> sent; // what the websocket wrote to the transport
     std::vector<std::pair<ssize_t, std::string>> got; // what the read callback of the application saw
 
@@ -331,16 +332,17 @@ struct frame_peer {
         ws.connected = true; // past the upgrade
         ws.data = this;
         ws.tr = this;
+        stream.data = &ws;
         ws.read_cb = [](uv_stream_t *s, ssize_t nread, const uv_buf_t *buf) {
             auto p = static_cast<frame_peer *>(s->data);
             p->got.emplace_back(nread, nread > 0 ? std::string(buf->base, nread) : std::string());
         };
-        ws.tr_write = [](uv_write_t *req, void *tr, uv_buf_t *bufs, int n, uv_write_cb) -> int {
+        ws.tr_write = [](uv_write_t *req, void *tr, uv_buf_t *bufs, int n, uv_write_cb cb) -> int {
             auto p = static_cast<frame_peer *>(tr);
             for (int i = 0; i < n; i++) p->sent.emplace_back(bufs[i].base, bufs[i].len);
-            // as the transport's write callback does for a write that the application did not ask for
-            tlsuv__free(req->data);
-            tlsuv__free(req);
+            // the write completes at once
+            req->handle = (uv_stream_t *) &p->stream;
+            cb(req, 0);
             return 0;
         };
     }

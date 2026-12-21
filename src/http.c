@@ -574,37 +574,56 @@ struct tr_write_req_s {
     uv_write_t uv_req;
     void (*cb)(int status, void *arg);
     void *arg;
+    bool returned;  // the transport's write call has returned
+    bool completed; // the transport called back before that
+    int status;
 };
 
-static void link_write_cb(uv_link_t *l, int nwrote, void *data) {
-    struct tr_write_req_s *wr = (struct tr_write_req_s *) data;
-    if (wr->cb) {
-        wr->cb(nwrote, wr->arg);
+static void write_done(struct tr_write_req_s *wr, int status) {
+    if (!wr->returned) {
+        // called back from inside the write call: clt_write completes the write once that returns
+        wr->completed = true;
+        wr->status = status;
+        return;
     }
-    tlsuv__free(wr);
-}
-
-static void tr_write_cb(uv_write_t *req, int status) {
-    struct tr_write_req_s *wr = (struct tr_write_req_s *) req;
     if (wr->cb) {
         wr->cb(status, wr->arg);
     }
     tlsuv__free(wr);
 }
 
-static void clt_write(tlsuv_http_t *clt, uv_buf_t *buf, void(*cb)(int,void*), void *arg) {
-    assert(clt->src || clt->tr);
+static void link_write_cb(uv_link_t *l, int nwrote, void *data) {
+    write_done(data, nwrote);
+}
 
+static void tr_write_cb(uv_write_t *req, int status) {
+    write_done((struct tr_write_req_s *) req, status);
+}
+
+// `cb` is called once, also for a write that fails at once (the transport does not call back then),
+// and for a transport that both calls back and returns an error
+static void clt_write(tlsuv_http_t *clt, uv_buf_t *buf, void(*cb)(int,void*), void *arg) {
+    struct tr_write_req_s *wr = tlsuv__calloc(1, sizeof(*wr));
+    wr->cb = cb;
+    wr->arg = arg;
+    int rc;
     if (clt->src) {
-        struct tr_write_req_s *wr = tlsuv__calloc(1, sizeof(*wr));
-        wr->cb = cb;
-        wr->arg = arg;
-        uv_link_write(&clt->http_link, buf, 1, NULL, link_write_cb, wr);
+        rc = uv_link_write(&clt->http_link, buf, 1, NULL, link_write_cb, wr);
     } else if (clt->tr) {
-        struct tr_write_req_s *wr = tlsuv__calloc(1, sizeof(*wr));
-        wr->cb = cb;
-        wr->arg = arg;
-        clt->tr_write((uv_write_t*)wr, clt->tr, buf, 1, tr_write_cb);
+        rc = clt->tr_write((uv_write_t*)wr, clt->tr, buf, 1, tr_write_cb);
+    } else {
+        rc = UV_ENOTCONN; // the connection was closed
+    }
+
+    wr->returned = true;
+    if (wr->completed && rc < 0) {
+        UM_LOG(WARN, "http[%s:%s] transport called back from a write it failed (%d/%s): the write ends once",
+               clt->host, clt->port, rc, uv_strerror(rc));
+    } else if (rc < 0) {
+        UM_LOG(WARN, "http[%s:%s] write failed: %d/%s", clt->host, clt->port, rc, uv_strerror(rc));
+    }
+    if (wr->completed || rc < 0) {
+        write_done(wr, wr->completed ? wr->status : rc);
     }
 }
 
@@ -614,6 +633,8 @@ static void send_body(tlsuv_http_req_t *req) {
         CLT_LOG(ERR, "attempt to send body for inactive request");
     }
 
+    // a write that ends at once calls the chunk callback from clt_write, and the application can end the request
+    // there: the loop stops before it touches the request again
     uv_buf_t buf;
     while (req->req_body != NULL) {
         struct body_chunk_s *b = req->req_body;
@@ -631,6 +652,7 @@ static void send_body(tlsuv_http_req_t *req) {
                 buf.base = (char*)b->chunk;
                 buf.len = b->len;
                 clt_write(c, &buf, req_write_body_cb, b);
+                if (c->active != req) break;
 
                 buf.base = "\r\n";
                 buf.len = 2;
@@ -646,11 +668,13 @@ static void send_body(tlsuv_http_req_t *req) {
                 // writing no bytes only keeps its callback in order
                 buf = uv_buf_init(b->chunk, 0);
                 clt_write(c, &buf, req_write_body_cb, b);
+                if (c->active != req) break;
             }
         }
         else {
             buf = uv_buf_init(b->chunk, (unsigned int)b->len);
             clt_write(c, &buf, req_write_body_cb, b);
+            if (c->active != req) break;
             if (req->body_sent_size > req->req_body_size) {
                 CLT_LOG(WARN, "Supplied data[%zd] is larger than provided Content-Length[%zd]",
                         req->body_sent_size, req->req_body_size);

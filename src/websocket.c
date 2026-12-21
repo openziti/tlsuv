@@ -44,7 +44,12 @@ enum OpCode {
 typedef struct ws_write_s {
     uv_write_t r;
     uv_write_t *uv_req;
+    bool returned;  // the transport's write call has returned
+    bool completed; // the transport called back before that
+    int status;
 } ws_write_t;
+
+static void ws_write_done(tlsuv_websocket_t *ws, ws_write_t *ws_wreq, int status);
 
 extern tls_context *get_default_tls(void);
 
@@ -119,6 +124,50 @@ void tlsuv_websocket_set_header(tlsuv_websocket_t *ws, const char *name, const c
     set_http_header(&ws->req->req_headers, name, value);
 }
 
+static void ws_write_end(tlsuv_websocket_t *ws, ws_write_t *ws_wreq, int status, bool call_back) {
+    // the link of a websocket that is closed already has no websocket
+    if (status < 0 && ws != NULL) {
+        ws->closed = true;
+    }
+    uv_write_t *wr = ws_wreq->uv_req;
+    tlsuv__free(ws_wreq->r.data);
+    tlsuv__free(ws_wreq);
+    if (wr && call_back) {
+        wr->cb(wr, status);
+    }
+}
+
+// Like uv_write(): a write that fails at once returns the error, and its callback is not called. That includes a
+// failure the transport reports by calling back from inside its write call (whether or not it also returns it).
+static int ws_write_returned(tlsuv_websocket_t *ws, ws_write_t *ws_wreq, int rc) {
+    ws_wreq->returned = true;
+    if (ws_wreq->completed && rc < 0) {
+        UM_LOG(WARN, "transport called back from a write it failed (%d/%s): the write ends once", rc, uv_strerror(rc));
+    }
+    if (ws_wreq->completed && rc >= 0) {
+        rc = ws_wreq->status < 0 ? ws_wreq->status : 0;
+        if (rc == 0) {
+            ws_write_end(ws, ws_wreq, 0, true);
+            return 0;
+        }
+    }
+    if (rc < 0) {
+        UM_LOG(WARN, "write failed: %d/%s", rc, uv_strerror(rc));
+        ws_write_end(ws, ws_wreq, rc, false);
+    }
+    return rc;
+}
+
+static void ws_write_done(tlsuv_websocket_t *ws, ws_write_t *ws_wreq, int status) {
+    if (!ws_wreq->returned) {
+        // called back from inside the write call: ws_write_returned() ends the write once that returns
+        ws_wreq->completed = true;
+        ws_wreq->status = status;
+        return;
+    }
+    ws_write_end(ws, ws_wreq, status, true);
+}
+
 static void ws_tr_write_http_req(tlsuv_websocket_t *ws) {
     uv_buf_t buf;
     buf.base = tlsuv__malloc(8196);
@@ -129,7 +178,7 @@ static void ws_tr_write_http_req(tlsuv_websocket_t *ws) {
     ws_write_t *ws_wreq = tlsuv__calloc(1, sizeof(ws_write_t));
     ws_wreq->r.data = buf.base;
 
-    ws->tr_write((uv_write_t*)ws_wreq, ws->tr, &buf, 1, ws_tr_write_cb);
+    ws_write_returned(ws, ws_wreq, ws->tr_write((uv_write_t*)ws_wreq, ws->tr, &buf, 1, ws_tr_write_cb));
 }
 
 static void ws_tr_read_cb(uv_stream_t *t, ssize_t status, const uv_buf_t *b) {
@@ -294,8 +343,11 @@ int tlsuv_websocket_connect(uv_connect_t *req, tlsuv_websocket_t *ws, const char
 
 int tlsuv_websocket_write(uv_write_t *req, tlsuv_websocket_t *ws, uv_buf_t *buf, uv_write_cb cb) {
     if (ws->closed) {
-        cb(req, UV_ECONNRESET);
         return UV_ECONNRESET;
+    }
+    // before the upgrade completes there is nothing to write to: the write fails, the websocket carries on
+    if (!ws->connected) {
+        return UV_ENOTCONN;
     }
 
     UM_LOG(TRACE, "tlsuv_websocket_write(%zd bytes)", buf->len);
@@ -344,9 +396,9 @@ int tlsuv_websocket_write(uv_write_t *req, tlsuv_websocket_t *ws, uv_buf_t *buf,
     ws_wreq->r.data = frame;
 
     if (ws->tr) {
-        return ws->tr_write((uv_write_t*)ws_wreq, ws->tr, &bufs, 1, ws_tr_write_cb);
+        return ws_write_returned(ws, ws_wreq, ws->tr_write((uv_write_t*)ws_wreq, ws->tr, &bufs, 1, ws_tr_write_cb));
     }
-    return uv_link_write(&ws->ws_link, &bufs, 1, NULL, ws_write_cb, ws_wreq);
+    return ws_write_returned(ws, ws_wreq, uv_link_write(&ws->ws_link, &bufs, 1, NULL, ws_write_cb, ws_wreq));
 }
 
 
@@ -376,37 +428,11 @@ static void src_connect_cb(tlsuv_src_t *sl, int status, void *connect_ctx) {
 
 static void ws_tr_write_cb(uv_write_t *req, int status) {
     UM_LOG(VERB, "ws_tr_write_cb status = %d", status);
-    ws_write_t *ws_wreq = (ws_write_t *) req;
-    uv_write_t *r = ws_wreq->uv_req;
-
-    tlsuv_websocket_t *ws = req->handle->data;
-
-    if (status < 0) {
-        ws->closed = true;
-    }
-
-    if (r) {
-        ws_wreq->uv_req = NULL;
-        r->cb(r, status);
-    }
-    tlsuv__free(ws_wreq->r.data);
-    tlsuv__free(ws_wreq);
+    ws_write_done(req->handle->data, (ws_write_t *) req, status);
 }
 static void ws_write_cb(uv_link_t *l, int nwrote, void *data) {
-    ws_write_t *ws_wreq = data;
     UM_LOG(VERB, "write complete rc = %d", nwrote);
-
-    if (nwrote < 0) {
-        tlsuv_websocket_t *ws = l->data;
-        ws->closed = true;
-    }
-
-    if (ws_wreq->uv_req) {
-        uv_write_t *wr = ws_wreq->uv_req;
-        wr->cb(wr, nwrote);
-    }
-    tlsuv__free(ws_wreq->r.data);
-    tlsuv__free(ws_wreq);
+    ws_write_done(l->data, data, nwrote);
 }
 
 int ws_read_start(uv_link_t *l) {
@@ -423,7 +449,7 @@ int ws_read_start(uv_link_t *l) {
     ws_write_t *ws_wreq = tlsuv__calloc(1, sizeof(ws_write_t));
     ws_wreq->r.data = buf.base;
 
-    return uv_link_propagate_write(l->parent, l, &buf, 1, NULL, ws_write_cb, ws_wreq);
+    return ws_write_returned(ws, ws_wreq, uv_link_propagate_write(l->parent, l, &buf, 1, NULL, ws_write_cb, ws_wreq));
 }
 
 void ws_read_cb(uv_link_t *l, ssize_t nread, const uv_buf_t *buf) {
@@ -654,9 +680,9 @@ static void send_pong(tlsuv_websocket_t* ws, const char* ping_data, size_t len) 
     ws_wreq->r.data = buf.base;
 
     if (ws->src) {
-        uv_link_write(&ws->ws_link, &buf, 1, NULL, ws_write_cb, ws_wreq);
+        ws_write_returned(ws, ws_wreq, uv_link_write(&ws->ws_link, &buf, 1, NULL, ws_write_cb, ws_wreq));
     } else if (ws->tr) {
-        ws->tr_write((uv_write_t*)ws_wreq, ws->tr, &buf, 1, ws_tr_write_cb);
+        ws_write_returned(ws, ws_wreq, ws->tr_write((uv_write_t*)ws_wreq, ws->tr, &buf, 1, ws_tr_write_cb));
     } else {
         tlsuv__free(buf.base);
         tlsuv__free(ws_wreq);
@@ -666,6 +692,12 @@ static void send_pong(tlsuv_websocket_t* ws, const char* ping_data, size_t len) 
 int tlsuv_websocket_ping(tlsuv_websocket_t *ws) {
     if (ws == NULL) {
         return UV_EINVAL;
+    }
+    if (ws->closed) {
+        return UV_ECONNRESET;
+    }
+    if (!ws->connected) {
+        return UV_ENOTCONN;
     }
 
     UM_LOG(TRACE, "sending ping frame");
@@ -693,14 +725,13 @@ int tlsuv_websocket_ping(tlsuv_websocket_t *ws) {
     ws_wreq->r.data = buf.base;
 
     if (ws->src) {
-        uv_link_write(&ws->ws_link, &buf, 1, NULL, ws_write_cb, ws_wreq);
-    } else if (ws->tr) {
-        ws->tr_write((uv_write_t*)ws_wreq, ws->tr, &buf, 1, ws_tr_write_cb);
-    } else {
-        tlsuv__free(buf.base);
-        tlsuv__free(ws_wreq);
+        return ws_write_returned(ws, ws_wreq, uv_link_write(&ws->ws_link, &buf, 1, NULL, ws_write_cb, ws_wreq));
     }
-
+    if (ws->tr) {
+        return ws_write_returned(ws, ws_wreq, ws->tr_write((uv_write_t*)ws_wreq, ws->tr, &buf, 1, ws_tr_write_cb));
+    }
+    tlsuv__free(buf.base);
+    tlsuv__free(ws_wreq);
     return 0;
 }
 
