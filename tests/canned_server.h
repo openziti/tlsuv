@@ -19,6 +19,7 @@
 
 #include <catch2/catch_all.hpp>
 
+#include <atomic>
 #include <cassert>
 #include <string>
 #include <uv.h>
@@ -61,8 +62,11 @@ struct canned_server {
     std::string reply;
     std::string trailer;
     std::string request; // what the server read of the first request
-    bool done = false; // the connection has been closed by the server
+    std::atomic<bool> replied{false}; // the reply has been written (read from other threads too)
+    std::atomic<bool> done{false}; // the connection has been closed by the server (read from other threads too)
     bool keep_open = false; // after the reply (and no trailer) the connection stays open until the client closes it
+    bool stop_reading = false; // with keep_open: the server reads nothing more, the client's writes back up
+    conn *reading_stopped = nullptr; // the connection that stopped reading: it is closed with the server
 
     canned_server(uv_loop_t *loop, std::string reply, std::string trailer) :
             reply(std::move(reply)), trailer(std::move(trailer)) {
@@ -87,6 +91,10 @@ struct canned_server {
 
     void close() {
         if (!uv_is_closing((uv_handle_t *) &listener)) uv_close((uv_handle_t *) &listener, nullptr);
+        if (reading_stopped) {
+            reading_stopped->finish();
+            reading_stopped = nullptr;
+        }
     }
 
     static void alloc_request(uv_handle_t *h, size_t, uv_buf_t *buf) {
@@ -115,9 +123,14 @@ struct canned_server {
                           uv_read_stop(s);
                           c->send(c->srv->reply, [](uv_write_t *w, int) {
                               auto c = (conn *) w->handle->data;
+                              c->srv->replied = true;
                               // a trailer closes the connection after it is sent, keep_open would be ignored
                               assert(!c->srv->keep_open || c->srv->trailer.empty());
                               if (c->srv->keep_open && c->srv->trailer.empty()) {
+                                  if (c->srv->stop_reading) {
+                                      c->srv->reading_stopped = c; // the connection stays until the server is closed
+                                      return;
+                                  }
                                   // what the client sends from now on is ignored; its close ends the connection
                                   uv_read_start((uv_stream_t *) &c->tcp, alloc_request,
                                                 [](uv_stream_t *s, ssize_t nread, const uv_buf_t *) {

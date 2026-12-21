@@ -51,6 +51,9 @@ struct body_chunk_s {
     tlsuv_http_req_t* req;
     // marks the end of a chunked body, as opposed to an empty chunk supplied by the app
     bool end;
+    // in the request's body_done queue: the chunk is written or cancelled, its callback gets `status`
+    bool done;
+    ssize_t status;
 
     struct body_chunk_s* next;
 };

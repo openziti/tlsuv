@@ -237,7 +237,8 @@ int tlsuv_http_req_form(tlsuv_http_req_t* req, size_t count, const tlsuv_http_pa
         return UV_EINVAL;
     }
 
-    if (req->state > headers_sent) {
+    // the response is over (complete, failed or cancelled): the request only waits for the callbacks of its chunks
+    if (req->released || req->resp_ended || req->state > headers_sent) {
         return UV_EINVAL;
     }
 
