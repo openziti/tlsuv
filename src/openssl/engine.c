@@ -173,6 +173,7 @@ static tls_context openssl_context_api = {
         .parse_pkcs7_certs = parse_pkcs7_certs,
 //        .write_cert_to_pem = write_cert_pem,
         .generate_key = gen_key,
+        .generate_key_ex = gen_key_ex,
         .load_key = load_key,
         .load_pkcs11_key = load_pkcs11_key,
         .generate_pkcs11_key = gen_pkcs11_key,
@@ -1432,10 +1433,20 @@ static int parse_pkcs7_certs(tlsuv_certificate_t *chain, const char *pkcs7buf, s
 }
 
 
-// ECDSA P-384 is paired with SHA-384; every other key keeps SHA-256
+// ECDSA P-384 is paired with SHA-384 and P-521 with SHA-512; keys that sign the message
+// itself (Ed25519, ML-DSA) take no digest: OpenSSL names none ("UNDEF") for them;
+// every other key keeps SHA-256
 static const EVP_MD *csr_digest(EVP_PKEY *pk) {
-    if (EVP_PKEY_base_id(pk) == EVP_PKEY_EC && EVP_PKEY_bits(pk) == 384) {
-        return EVP_sha384();
+    char name[64] = "";
+    if (EVP_PKEY_get_default_digest_name(pk, name, sizeof(name)) > 0 && strcmp(name, "UNDEF") == 0) {
+        return NULL;
+    }
+    if (EVP_PKEY_base_id(pk) == EVP_PKEY_EC) {
+        switch (EVP_PKEY_bits(pk)) {
+            case 384: return EVP_sha384();
+            case 521: return EVP_sha512();
+            default: break;
+        }
     }
     return EVP_sha256();
 }

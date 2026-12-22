@@ -105,6 +105,126 @@ TEST_CASE("CSR of a generated key is signed with SHA-384", "[engine]") {
 }
 
 
+#if defined(TEST_openssl) || defined(TEST_boringssl)
+static constexpr bool can_generate_ed25519 = true;
+#else
+static constexpr bool can_generate_ed25519 = false;
+#endif
+
+static std::string pubkey_der(tlsuv_private_key_t key) {
+    auto pub = key->pubkey(key);
+    REQUIRE(pub != nullptr);
+    char *pem = nullptr;
+    size_t pemlen = 0;
+    REQUIRE(pub->to_pem(pub, &pem, &pemlen) == 0);
+    std::string der = pem_der(std::string(pem, pemlen));
+    free(pem);
+    pub->free(pub);
+    return der;
+}
+
+struct ec_case {
+    enum tlsuv_key_type type;
+    Oid curve;
+    enum hash_algo md;
+    Oid csr_sig;
+    Oid csr_unwanted;
+};
+
+// every backend generates the NIST curves; the CSR digest grows with the curve
+static const ec_case ec_cases[] = {
+    {TLSUV_KEY_EC_P256, Oid::Prime256v1, hash_SHA256, Oid::EcdsaSha256, Oid::EcdsaSha384},
+    {TLSUV_KEY_EC_P384, Oid::Secp384r1, hash_SHA384, Oid::EcdsaSha384, Oid::EcdsaSha256},
+    {TLSUV_KEY_EC_P521, Oid::Secp521r1, hash_SHA512, Oid::EcdsaSha512, Oid::EcdsaSha256},
+};
+
+TEST_CASE("generate_key_ex makes EC keys on every backend", "[key]") {
+    auto c = GENERATE(from_range(ec_cases));
+    INFO("key type " << c.type);
+
+    tls_context *ctx = default_tls_context();
+    REQUIRE(ctx->generate_key_ex != nullptr);
+
+    tlsuv_private_key_t key = nullptr;
+    REQUIRE(ctx->generate_key_ex(&key, c.type) == 0);
+    REQUIRE(key != nullptr);
+    CHECK(der_has(pubkey_der(key), c.curve));
+    REQUIRE(key->key_type != nullptr);
+    CHECK(key->key_type(key) == c.type);
+
+    const char *data = "this is an important message";
+    size_t datalen = strlen(data);
+    char sig[512] = {};
+    size_t siglen = sizeof(sig);
+    REQUIRE(key->sign(key, c.md, data, datalen, sig, &siglen) == 0);
+    auto pub = key->pubkey(key);
+    REQUIRE(pub != nullptr);
+    CHECK(pub->verify(pub, c.md, data, datalen, sig, siglen) == 0);
+    pub->free(pub);
+
+    check_csr_signature(ctx, key, c.csr_sig, c.csr_unwanted);
+
+    key->free(key);
+    ctx->free_ctx(ctx);
+}
+
+TEST_CASE("generate_key_ex makes Ed25519 keys", "[key]") {
+    tls_context *ctx = default_tls_context();
+
+    tlsuv_private_key_t key = nullptr;
+    int rc = ctx->generate_key_ex(&key, TLSUV_KEY_ED25519);
+    if (!can_generate_ed25519) {
+        CHECK(rc != 0);
+        CHECK(key == nullptr);
+        ctx->free_ctx(ctx);
+        return;
+    }
+    REQUIRE(rc == 0);
+    REQUIRE(key != nullptr);
+    CHECK(der_has(pubkey_der(key), Oid::Ed25519));
+    REQUIRE(key->key_type != nullptr);
+    CHECK(key->key_type(key) == TLSUV_KEY_ED25519);
+
+    // Ed25519 signs the message itself
+    const char *data = "this is an important message";
+    size_t datalen = strlen(data);
+    char sig[128] = {};
+    size_t siglen = sizeof(sig);
+    REQUIRE(key->sign(key, hash_NONE, data, datalen, sig, &siglen) == 0);
+    CHECK(siglen == 64);
+
+    // the PEM loads back as the same key
+    char *pem = nullptr;
+    size_t pemlen = 0;
+    REQUIRE(key->to_pem(key, &pem, &pemlen) == 0);
+    tlsuv_private_key_t loaded = nullptr;
+    REQUIRE(ctx->load_key(&loaded, pem, pemlen) == 0);
+    free(pem);
+    CHECK(loaded->key_type(loaded) == TLSUV_KEY_ED25519);
+    auto pub = loaded->pubkey(loaded);
+    REQUIRE(pub != nullptr);
+    CHECK(pub->verify(pub, hash_NONE, data, datalen, sig, siglen) == 0);
+    pub->free(pub);
+    loaded->free(loaded);
+
+    // the CSR is signed with Ed25519, without a digest
+    check_csr_signature(ctx, key, Oid::Ed25519, Oid::EcdsaSha256);
+
+    key->free(key);
+    ctx->free_ctx(ctx);
+}
+
+TEST_CASE("generate_key_ex refuses other key types", "[key]") {
+    auto type = GENERATE(TLSUV_KEY_UNKNOWN, TLSUV_KEY_RSA, (enum tlsuv_key_type) 1000);
+    INFO("key type " << type);
+
+    tls_context *ctx = default_tls_context();
+    tlsuv_private_key_t key = nullptr;
+    CHECK(ctx->generate_key_ex(&key, type) != 0);
+    CHECK(key == nullptr);
+    ctx->free_ctx(ctx);
+}
+
 TEST_CASE("key gen", "[key]") {
     tls_context *ctx = default_tls_context();
 

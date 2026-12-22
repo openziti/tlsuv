@@ -140,6 +140,9 @@ and is listed last as the least preferred choice.
 | Accept partial certificate chains | ✅ | ✅ | ❌ | ❌ | ❌ |
 | Peer certificate after handshake (`get_peer_cert`) | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Key generation, CSR generation | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Generate EC P-256 / P-384 / P-521 keys (`generate_key_ex`) | ✅ [^14] | ✅ [^14] | ✅ | ✅ | ✅ [^14] |
+| Generate Ed25519 keys (`generate_key_ex`) | ✅ [^15] | ✅ [^15] | ❌ | ❌ | ❌ |
+| Generate ML-DSA keys (`generate_key_ex`) | ✅ [^12] | ✅ [^13] | ❌ | ❌ | ❌ |
 | [PKCS#11](https://en.wikipedia.org/wiki/PKCS_11) keys | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Keys in the platform keychain (`*_keychain_key`) | ✅ [^2] | ✅ [^2] | ✅ [^3] | ❌ | ❌ |
 | **Client** | | | | | |
@@ -180,6 +183,11 @@ is no fallback to unrestricted credentials: server engines are not created and c
 are selected, while key-agreement groups and signature algorithms stay at the system defaults.
 [^11]: Policy only, full approved set (RSA-PSS signatures only take effect in TLS 1.3, mbedTLS 3.6 does not support them
 in TLS 1.2): mbedTLS has no FIPS-validated mode, so the status stays `TLS_FIPS_UNSUPPORTED`.
+[^12]: OpenSSL 3.5 or later. TLS 1.3 only, and not with `require_fips`.
+[^13]: BoringSSL 2026-08 or later. TLS 1.3 only, and not with `require_fips`.
+[^14]: `require_fips` leaves P-521 keys out of handshakes where the backend restricts signature algorithms
+(OpenSSL, BoringSSL, mbedTLS).
+[^15]: Not in handshakes with `require_fips`.
 
 `require_fips` limits the algorithms negotiated in the handshake (cipher suites, key-agreement groups and signature
 algorithms, as far as the backend allows). It does not constrain X.509 certificate chain validation (certificate

@@ -86,6 +86,9 @@ static int privkey_ext_rsa_enc(int msglen, const unsigned char *msg,
                                RSA *rsa, int padding);
 
 
+static enum tlsuv_key_type privkey_type(tlsuv_private_key_t pk);
+static int gen_ec_key(tlsuv_private_key_t *key, int curve_nid);
+
 static struct priv_key_s PRIV_KEY_API = {
         .free = privkey_free,
         .to_pem = privkey_to_pem,
@@ -93,6 +96,7 @@ static struct priv_key_s PRIV_KEY_API = {
         .sign = privkey_sign,
         .get_certificate = privkey_get_cert,
         .store_certificate = privkey_store_cert,
+        .key_type = privkey_type,
 };
 
 static int (*orig_ec_sign)(int, const unsigned char *, int, unsigned char *, unsigned int *,
@@ -741,12 +745,16 @@ error:
 }
 
 int gen_key(tlsuv_private_key_t *key) {
+    return gen_ec_key(key, NID_secp384r1);
+}
+
+static int gen_ec_key(tlsuv_private_key_t *key, int curve_nid) {
     int rc = 0;
 
     EVP_PKEY *pk = EVP_PKEY_new();
     EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
     EVP_PKEY_keygen_init(pctx);
-    EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, NID_secp384r1);
+    EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, curve_nid);
 
     if (!EVP_PKEY_keygen(pctx, &pk)) {
         uint32_t err = ERR_get_error();
@@ -761,6 +769,88 @@ int gen_key(tlsuv_private_key_t *key) {
 
     EVP_PKEY_CTX_free(pctx);
     return rc;
+}
+
+// OpenSSL algorithm names of the ML-DSA parameter sets
+static const struct {
+    enum tlsuv_key_type type;
+    const char *name;
+} mldsa_algs[] = {
+    {TLSUV_KEY_ML_DSA_44, "ML-DSA-44"},
+    {TLSUV_KEY_ML_DSA_65, "ML-DSA-65"},
+    {TLSUV_KEY_ML_DSA_87, "ML-DSA-87"},
+};
+
+int gen_key_ex(tlsuv_private_key_t *key, enum tlsuv_key_type type) {
+    *key = NULL;
+    const char *alg = NULL;
+    switch (type) {
+        case TLSUV_KEY_EC_P256: return gen_ec_key(key, NID_X9_62_prime256v1);
+        case TLSUV_KEY_EC_P384: return gen_ec_key(key, NID_secp384r1);
+        case TLSUV_KEY_EC_P521: return gen_ec_key(key, NID_secp521r1);
+        case TLSUV_KEY_ED25519: alg = "ED25519"; break;
+        default:
+            for (size_t i = 0; i < sizeof(mldsa_algs) / sizeof(mldsa_algs[0]); i++) {
+                if (mldsa_algs[i].type == type) {
+                    alg = mldsa_algs[i].name;
+                }
+            }
+    }
+    if (alg == NULL) {
+        UM_LOG(WARN, "key type[%d] is not supported", (int) type);
+        return -1;
+    }
+
+    // ML-DSA needs OpenSSL 3.5 or later; older versions fail to fetch the algorithm
+    EVP_PKEY *pk = EVP_PKEY_Q_keygen(NULL, NULL, alg);
+    if (pk == NULL) {
+        unsigned long err = ERR_get_error();
+        UM_LOG(ERR, "failed to generate %s key: %s", alg, tls_error(err));
+        return -1;
+    }
+
+    *key = new_private_key(pk);
+    return 0;
+}
+
+static enum tlsuv_key_type ec_key_type(EVP_PKEY *pk) {
+    char group[64] = "";
+    if (EVP_PKEY_get_group_name(pk, group, sizeof(group), NULL) == 1) {
+        if (strcmp(group, SN_X9_62_prime256v1) == 0) return TLSUV_KEY_EC_P256;
+        if (strcmp(group, SN_secp384r1) == 0) return TLSUV_KEY_EC_P384;
+        if (strcmp(group, SN_secp521r1) == 0) return TLSUV_KEY_EC_P521;
+        return TLSUV_KEY_UNKNOWN;
+    }
+
+    // keys backed by PKCS#11 or a keychain may not export their group: go by size
+    switch (EVP_PKEY_bits(pk)) {
+        case 256: return TLSUV_KEY_EC_P256;
+        case 384: return TLSUV_KEY_EC_P384;
+        case 521: return TLSUV_KEY_EC_P521;
+        default: return TLSUV_KEY_UNKNOWN;
+    }
+}
+
+static enum tlsuv_key_type privkey_type(tlsuv_private_key_t k) {
+    EVP_PKEY *pk = ((struct priv_key_s *) k)->pkey;
+    if (pk == NULL) {
+        return TLSUV_KEY_UNKNOWN;
+    }
+
+    switch (EVP_PKEY_get_base_id(pk)) {
+        case EVP_PKEY_EC: return ec_key_type(pk);
+        case EVP_PKEY_RSA:
+        case EVP_PKEY_RSA_PSS: return TLSUV_KEY_RSA;
+        case EVP_PKEY_ED25519: return TLSUV_KEY_ED25519;
+        default: break;
+    }
+
+    for (size_t i = 0; i < sizeof(mldsa_algs) / sizeof(mldsa_algs[0]); i++) {
+        if (EVP_PKEY_is_a(pk, mldsa_algs[i].name)) {
+            return mldsa_algs[i].type;
+        }
+    }
+    return TLSUV_KEY_UNKNOWN;
 }
 
 static ECDSA_SIG *privkey_ext_ecdsa(const unsigned char *digest, int len,

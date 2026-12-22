@@ -35,6 +35,8 @@ struct win32crypto_public_key_s {
 };
 
 extern int win32crypto_generate_key(tlsuv_private_key_t *key);
+// algorithm: BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_ECDSA_P384_ALGORITHM or BCRYPT_ECDSA_P521_ALGORITHM
+extern int win32crypto_generate_ec_key(tlsuv_private_key_t *key, LPCWSTR algorithm);
 extern int win32crypto_load_key(tlsuv_private_key_t *key, const char *data, size_t datalen);
 
 // pure-signature verify (hash_NONE): ML-DSA keys, on a Windows version whose CNG has ML-DSA

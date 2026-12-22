@@ -175,6 +175,19 @@ static struct cert_s cert_api = {
     .get_expiration = cert_expiration,
 };
 
+// NIST curves only on this backend (see tls_context_s::generate_key_ex())
+static int gen_key_ex(tlsuv_private_key_t *key, enum tlsuv_key_type type) {
+    *key = NULL;
+    switch (type) {
+        case TLSUV_KEY_EC_P256: return gen_ec_key(key, MBEDTLS_ECP_DP_SECP256R1);
+        case TLSUV_KEY_EC_P384: return gen_ec_key(key, MBEDTLS_ECP_DP_SECP384R1);
+        case TLSUV_KEY_EC_P521: return gen_ec_key(key, MBEDTLS_ECP_DP_SECP521R1);
+        default:
+            UM_LOG(WARN, "key type[%d] is not supported", (int) type);
+            return -1;
+    }
+}
+
 static tls_context mbedtls_context_api = {
         // .new_server_engine: TLS server engines are OpenSSL-only
         .version = mbedtls_version,
@@ -189,6 +202,7 @@ static tls_context mbedtls_context_api = {
         .set_cert_verify = mbedtls_set_cert_verify,
         .parse_pkcs7_certs = parse_pkcs7_certs,
         .generate_key = gen_key,
+        .generate_key_ex = gen_key_ex,
         .load_key = load_key,
         .load_pkcs11_key = load_key_p11,
         .load_cert = mbedtls_load_cert,
@@ -1126,10 +1140,14 @@ static int write_cert_pem(const struct tlsuv_certificate_s * cert, int full_chai
 }
 
 
-// ECDSA P-384 is paired with SHA-384; every other key keeps SHA-256
+// ECDSA P-384 is paired with SHA-384 and P-521 with SHA-512; every other key keeps SHA-256
 static mbedtls_md_type_t csr_digest(const mbedtls_pk_context *pk) {
-    if (mbedtls_pk_get_type(pk) == MBEDTLS_PK_ECKEY && mbedtls_pk_get_bitlen(pk) == 384) {
-        return MBEDTLS_MD_SHA384;
+    if (mbedtls_pk_get_type(pk) == MBEDTLS_PK_ECKEY) {
+        switch (mbedtls_pk_get_bitlen(pk)) {
+            case 384: return MBEDTLS_MD_SHA384;
+            case 521: return MBEDTLS_MD_SHA512;
+            default: break;
+        }
     }
     return MBEDTLS_MD_SHA256;
 }

@@ -23,6 +23,12 @@
 #include <tlsuv/tls_engine.h>
 #include <tlsuv/tlsuv.h>
 
+#include "openssl_fixtures.h"
+#include "pem_der.h"
+
+#define str__(x) #x
+#define str_(x) str__(x)
+
 #if defined(TEST_boringssl)
 #include <openssl/evp.h>
 #endif
@@ -313,5 +319,126 @@ TEST_CASE("hash_NONE is refused for a key that signs a digest", "[key]") {
 
     pub->free(pub);
     key->free(key);
+    tls->free_ctx(tls);
+}
+
+struct mldsa_level {
+    enum tlsuv_key_type type;
+    Oid oid;
+    size_t sig_len;
+};
+
+static const mldsa_level mldsa_levels[] = {
+    {TLSUV_KEY_ML_DSA_44, Oid::MlDsa44, 2420},
+    {TLSUV_KEY_ML_DSA_65, Oid::MlDsa65, 3309},
+    {TLSUV_KEY_ML_DSA_87, Oid::MlDsa87, 4627},
+};
+
+static std::string pubkey_der(tlsuv_private_key_t key) {
+    auto pub = key->pubkey(key);
+    REQUIRE(pub != nullptr);
+    char *pem = nullptr;
+    size_t pemlen = 0;
+    REQUIRE(pub->to_pem(pub, &pem, &pemlen) == 0);
+    std::string der = pem_der(std::string(pem, pemlen));
+    free(pem);
+    pub->free(pub);
+    return der;
+}
+
+TEST_CASE("generate_key_ex makes ML-DSA keys", "[key]") {
+    auto level = GENERATE(from_range(mldsa_levels));
+    INFO("key type " << level.type);
+
+    tls_context *tls = default_tls_context();
+    REQUIRE(tls->generate_key_ex != nullptr);
+
+    tlsuv_private_key_t key = nullptr;
+    int rc = tls->generate_key_ex(&key, level.type);
+    if (!can_sign_mldsa) {
+        CHECK(rc != 0);
+        CHECK(key == nullptr);
+        tls->free_ctx(tls);
+        return;
+    }
+    REQUIRE(rc == 0);
+    REQUIRE(key != nullptr);
+
+    REQUIRE(key->key_type != nullptr);
+    CHECK(key->key_type(key) == level.type);
+    CHECK(der_has(pubkey_der(key), level.oid));
+
+    const char *data = "this is an important message";
+    size_t datalen = strlen(data);
+    char sig[8192] = {};
+    size_t siglen = sizeof(sig);
+    REQUIRE(key->sign(key, hash_NONE, data, datalen, sig, &siglen) == 0);
+    CHECK(siglen == level.sig_len);
+
+    // the PEM loads back as the same key
+    char *pem = nullptr;
+    size_t pemlen = 0;
+    REQUIRE(key->to_pem(key, &pem, &pemlen) == 0);
+    tlsuv_private_key_t loaded = nullptr;
+    REQUIRE(tls->load_key(&loaded, pem, pemlen) == 0);
+    free(pem);
+    CHECK(loaded->key_type(loaded) == level.type);
+    auto pub = loaded->pubkey(loaded);
+    REQUIRE(pub != nullptr);
+    CHECK(pub->verify(pub, hash_NONE, data, datalen, sig, siglen) == 0);
+    pub->free(pub);
+
+    loaded->free(loaded);
+    key->free(key);
+    tls->free_ctx(tls);
+}
+
+TEST_CASE("CSR of an ML-DSA key is signed with ML-DSA", "[engine]") {
+    if (!can_sign_mldsa) {
+        SKIP("TLS backend has no ML-DSA keys");
+    }
+    auto level = GENERATE(from_range(mldsa_levels));
+    INFO("key type " << level.type);
+
+    tls_context *tls = default_tls_context();
+    tlsuv_private_key_t key = nullptr;
+    REQUIRE(tls->generate_key_ex(&key, level.type) == 0);
+
+    char *pem = nullptr;
+    size_t pemlen = 0;
+    REQUIRE(tls->generate_csr_to_pem(key, &pem, &pemlen, "CN", "mldsa-csr", NULL) == 0);
+    std::string csr(pem, pemlen);
+    free(pem);
+
+    CHECK(der_has(pem_der(csr), level.oid));
+#ifdef TEST_HAVE_OPENSSL_API
+    CHECK(verify_csr(csr) == "/CN=mldsa-csr");
+#endif
+
+    key->free(key);
+    tls->free_ctx(tls);
+}
+
+TEST_CASE("key_type of loaded keys", "[key]") {
+    tls_context *tls = default_tls_context();
+
+    tlsuv_private_key_t key = nullptr;
+    REQUIRE(tls->generate_key(&key) == 0);
+    REQUIRE(key->key_type != nullptr);
+    CHECK(key->key_type(key) == TLSUV_KEY_EC_P384);
+    key->free(key);
+
+    // tests/certs/server.key is RSA
+    const char *rsa_key = str_(TEST_SERVER_KEY);
+    REQUIRE(tls->load_key(&key, rsa_key, strlen(rsa_key)) == 0);
+    CHECK(key->key_type(key) == TLSUV_KEY_RSA);
+    key->free(key);
+
+    if (can_sign_mldsa) {
+        REQUIRE(tls->load_key(&key, mldsa44_key, strlen(mldsa44_key)) == 0);
+        CHECK(key->key_type(key) == TLSUV_KEY_ML_DSA_44);
+        key->free(key);
+    }
+
     tls->free_ctx(tls);
 }

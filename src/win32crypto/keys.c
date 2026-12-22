@@ -38,6 +38,10 @@
 static struct win32crypto_private_key_s* new_private_key(NCRYPT_PROV_HANDLE ph, NCRYPT_KEY_HANDLE kh);
 
 extern int win32crypto_generate_key(tlsuv_private_key_t *key) {
+    return win32crypto_generate_ec_key(key, BCRYPT_ECDSA_P384_ALGORITHM);
+}
+
+extern int win32crypto_generate_ec_key(tlsuv_private_key_t *key, LPCWSTR algorithm) {
     NCRYPT_PROV_HANDLE ph = 0;
     NCRYPT_KEY_HANDLE kh = 0;
     *key = NULL;
@@ -46,7 +50,7 @@ extern int win32crypto_generate_key(tlsuv_private_key_t *key) {
     SECURITY_STATUS rc;
     if (
         (rc = NCryptOpenStorageProvider(&ph, MS_KEY_STORAGE_PROVIDER, 0)) == ERROR_SUCCESS &&
-        (rc = NCryptCreatePersistedKey(ph, &kh, BCRYPT_ECDSA_P384_ALGORITHM, NULL, 0, 0)) == ERROR_SUCCESS &&
+        (rc = NCryptCreatePersistedKey(ph, &kh, algorithm, NULL, 0, 0)) == ERROR_SUCCESS &&
         (rc = NCryptSetProperty(kh, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE*)&export_flags, sizeof(export_flags), 0)) == ERROR_SUCCESS &&
         (rc = NCryptFinalizeKey(kh, 0)) == ERROR_SUCCESS
     ) {
@@ -547,6 +551,33 @@ static void free_priv_key(struct tlsuv_private_key_s *key) {
     tlsuv__free(priv_key);
 }
 
+// CNG keys are RSA or ECDSA on the NIST curves: the length names the curve
+static enum tlsuv_key_type priv_key_type(tlsuv_private_key_t k) {
+    struct win32crypto_private_key_s *pk = (struct win32crypto_private_key_s *) k;
+    WCHAR group[16] = {};
+    DWORD len = 0;
+    if (NCryptGetProperty(pk->key, NCRYPT_ALGORITHM_GROUP_PROPERTY, (PBYTE)group, sizeof(group), &len, 0) != ERROR_SUCCESS) {
+        return TLSUV_KEY_UNKNOWN;
+    }
+    if (wcscmp(group, NCRYPT_RSA_ALGORITHM_GROUP) == 0) {
+        return TLSUV_KEY_RSA;
+    }
+    if (wcscmp(group, NCRYPT_ECDSA_ALGORITHM_GROUP) != 0) {
+        return TLSUV_KEY_UNKNOWN;
+    }
+
+    DWORD bits = 0;
+    if (NCryptGetProperty(pk->key, NCRYPT_LENGTH_PROPERTY, (PBYTE)&bits, sizeof(bits), &len, 0) != ERROR_SUCCESS) {
+        return TLSUV_KEY_UNKNOWN;
+    }
+    switch (bits) {
+        case 256: return TLSUV_KEY_EC_P256;
+        case 384: return TLSUV_KEY_EC_P384;
+        case 521: return TLSUV_KEY_EC_P521;
+        default: return TLSUV_KEY_UNKNOWN;
+    }
+}
+
 static struct tlsuv_private_key_s private_key_api = {
         .to_pem = priv_key_pem,
         .free = free_priv_key,
@@ -554,6 +585,7 @@ static struct tlsuv_private_key_s private_key_api = {
         .pubkey = priv_key_pub,
         .sign = priv_key_sign,
         .store_certificate = NULL,
+        .key_type = priv_key_type,
 };
 
 static struct win32crypto_private_key_s* new_private_key(NCRYPT_PROV_HANDLE ph, NCRYPT_KEY_HANDLE kh) {

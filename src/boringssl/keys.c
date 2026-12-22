@@ -63,12 +63,15 @@ static tlsuv_public_key_t privkey_pubkey(tlsuv_private_key_t pk);
 static int privkey_to_pem(tlsuv_private_key_t pk, char** pem, size_t* pemlen);
 static int privkey_sign(tlsuv_private_key_t pk, enum hash_algo md,
                         const char* data, size_t datalen, char* sig, size_t* siglen);
+static enum tlsuv_key_type privkey_type(tlsuv_private_key_t pk);
+static int gen_ec_key(tlsuv_private_key_t* key, int curve_nid);
 
 static struct priv_key_s PRIV_KEY_API = {
     .free = privkey_free,
     .to_pem = privkey_to_pem,
     .pubkey = privkey_pubkey,
     .sign = privkey_sign,
+    .key_type = privkey_type,
     // no PKCS11/keychain support in the BoringSSL backend, so no
     // get_certificate/store_certificate hook is provided (callers
     // already check these fields for NULL before use)
@@ -320,19 +323,104 @@ int load_key(tlsuv_private_key_t* key, const char* keydata, size_t keydatalen) {
 }
 
 const EVP_MD* csr_digest(EVP_PKEY* pkey) {
-    if (EVP_PKEY_id(pkey) == EVP_PKEY_EC && EVP_PKEY_bits(pkey) == 384) {
-        return EVP_sha384();
+    if (pure_signature_key(pkey)) {
+        return NULL;
+    }
+    if (EVP_PKEY_id(pkey) == EVP_PKEY_EC) {
+        switch (EVP_PKEY_bits(pkey)) {
+        case 384: return EVP_sha384();
+        case 521: return EVP_sha512();
+        default: break;
+        }
     }
     return EVP_sha256();
 }
 
+static int gen_ed25519_key(tlsuv_private_key_t* key) {
+    EVP_PKEY* pk = NULL;
+    EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, NULL);
+    if (pctx == NULL || !EVP_PKEY_keygen_init(pctx) || !EVP_PKEY_keygen(pctx, &pk)) {
+        uint32_t err = ERR_get_error();
+        UM_LOG(ERR, "failed to generate Ed25519 key: %s", tls_error(err));
+        EVP_PKEY_CTX_free(pctx);
+        return -1;
+    }
+    EVP_PKEY_CTX_free(pctx);
+    *key = new_private_key(pk);
+    return 0;
+}
+
+int gen_key_ex(tlsuv_private_key_t* key, enum tlsuv_key_type type) {
+    *key = NULL;
+#if defined(EVP_PKEY_ML_DSA_44) // BoringSSL 2026-08 and later
+    const EVP_PKEY_ALG* alg = NULL;
+#endif
+    switch (type) {
+    case TLSUV_KEY_EC_P256: return gen_ec_key(key, NID_X9_62_prime256v1);
+    case TLSUV_KEY_EC_P384: return gen_ec_key(key, NID_secp384r1);
+    case TLSUV_KEY_EC_P521: return gen_ec_key(key, NID_secp521r1);
+    case TLSUV_KEY_ED25519: return gen_ed25519_key(key);
+#if defined(EVP_PKEY_ML_DSA_44)
+    case TLSUV_KEY_ML_DSA_44: alg = EVP_pkey_ml_dsa_44(); break;
+    case TLSUV_KEY_ML_DSA_65: alg = EVP_pkey_ml_dsa_65(); break;
+    case TLSUV_KEY_ML_DSA_87: alg = EVP_pkey_ml_dsa_87(); break;
+#endif
+    default:
+        UM_LOG(WARN, "key type[%d] is not supported", (int)type);
+        return -1;
+    }
+
+#if defined(EVP_PKEY_ML_DSA_44)
+    EVP_PKEY* pk = EVP_PKEY_generate_from_alg(alg);
+    if (pk == NULL) {
+        uint32_t err = ERR_get_error();
+        UM_LOG(ERR, "failed to generate key type[%d]: %s", (int)type, tls_error(err));
+        return -1;
+    }
+    *key = new_private_key(pk);
+    return 0;
+#endif
+}
+
+static enum tlsuv_key_type privkey_type(tlsuv_private_key_t k) {
+    EVP_PKEY* pk = ((struct priv_key_s*)k)->pkey;
+    if (pk == NULL) {
+        return TLSUV_KEY_UNKNOWN;
+    }
+
+    switch (EVP_PKEY_id(pk)) {
+    case EVP_PKEY_EC: {
+        const EC_KEY* ec = EVP_PKEY_get0_EC_KEY(pk);
+        switch (ec ? EC_GROUP_get_curve_name(EC_KEY_get0_group(ec)) : NID_undef) {
+        case NID_X9_62_prime256v1: return TLSUV_KEY_EC_P256;
+        case NID_secp384r1: return TLSUV_KEY_EC_P384;
+        case NID_secp521r1: return TLSUV_KEY_EC_P521;
+        default: return TLSUV_KEY_UNKNOWN;
+        }
+    }
+    case EVP_PKEY_RSA:
+    case EVP_PKEY_RSA_PSS: return TLSUV_KEY_RSA;
+    case EVP_PKEY_ED25519: return TLSUV_KEY_ED25519;
+#if defined(EVP_PKEY_ML_DSA_44)
+    case EVP_PKEY_ML_DSA_44: return TLSUV_KEY_ML_DSA_44;
+    case EVP_PKEY_ML_DSA_65: return TLSUV_KEY_ML_DSA_65;
+    case EVP_PKEY_ML_DSA_87: return TLSUV_KEY_ML_DSA_87;
+#endif
+    default: return TLSUV_KEY_UNKNOWN;
+    }
+}
+
 int gen_key(tlsuv_private_key_t* key) {
+    return gen_ec_key(key, NID_secp384r1);
+}
+
+static int gen_ec_key(tlsuv_private_key_t* key, int curve_nid) {
     int rc = 0;
 
     EVP_PKEY* pk = EVP_PKEY_new();
     EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
     EVP_PKEY_keygen_init(pctx);
-    EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, NID_secp384r1);
+    EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, curve_nid);
 
     if (!EVP_PKEY_keygen(pctx, &pk)) {
         uint32_t err = ERR_get_error();
