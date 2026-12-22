@@ -207,6 +207,7 @@ error:
 }
 
 int tlsuv_http_req_query(tlsuv_http_req_t* req, size_t count, const tlsuv_http_pair params[]) {
+    if (req == NULL) return UV_EINVAL;
     if (req->state > headers_sent) {
         return UV_EINVAL;
     }
@@ -226,6 +227,7 @@ int tlsuv_http_req_query(tlsuv_http_req_t* req, size_t count, const tlsuv_http_p
 }
 
 int tlsuv_http_req_form(tlsuv_http_req_t* req, size_t count, const tlsuv_http_pair pairs[]) {
+    if (req == NULL) return UV_EINVAL;
     if (strcmp(req->method, "POST") != 0 &&
         strcmp(req->method, "PUT") != 0 &&
         strcmp(req->method, "PATCH") != 0 &&
