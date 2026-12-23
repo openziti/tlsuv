@@ -307,7 +307,7 @@ TEST_CASE("gen csr", "[engine]") {
 }
 
 #if defined(HSM_CONFIG)
-#define HSM_DRIVER xstr(HSM_LIB)
+#define HSM_DRIVER HSM_LIB
 
 TEST_CASE("pkcs11 valid pkcs#11 key", "[key]") {
     tls_context *ctx = default_tls_context();

@@ -8,10 +8,9 @@ find_package(parson CONFIG REQUIRED)
 FILE(COPY ${CMAKE_CURRENT_SOURCE_DIR}/testdata DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/ )
 CONFIGURE_FILE(softhsm2.conf.in ${CMAKE_CURRENT_BINARY_DIR}/softhsm2.conf)
 
-if (USE_OPENSSL)
+if (TLSUV_TLSLIB STREQUAL "openssl")
     find_library(softhsm_lib softhsm2 PATH_SUFFIXES softhsm)
     if (softhsm_lib)
-        set(PKCS11_OPTS -DHSM_LIB=${softhsm_lib} -DHSM_CONFIG=${CMAKE_CURRENT_BINARY_DIR}/softhsm2.conf)
         message("PKCS11 key test is ON")
         message("hsm lib = ${softhsm_lib}")
     else ()
@@ -81,7 +80,6 @@ add_executable(all_tests
         all_tests.cpp ${test_srcs})
 set_property(TARGET all_tests PROPERTY CXX_STANDARD 20)
 target_include_directories(all_tests PRIVATE ../src)
-target_compile_options(all_tests PRIVATE ${PKCS11_OPTS})
 target_compile_definitions(all_tests PRIVATE TEST_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/testdata)
 
 if (WIN32)
@@ -102,9 +100,10 @@ target_compile_definitions(all_tests PRIVATE
         TEST_OTHER_KEY=${TLSUV_TEST_CERTS_DIR}/other-client.key
         )
 if (softhsm_lib)
+    # string literals: GCC defines `linux` as 1, which would mangle an unquoted path
     target_compile_definitions(all_tests PRIVATE
-            HSM_LIB=${softhsm_lib}
-            HSM_CONFIG=${CMAKE_CURRENT_BINARY_DIR}/softhsm2.conf
+            HSM_LIB="${softhsm_lib}"
+            HSM_CONFIG="${CMAKE_CURRENT_BINARY_DIR}/softhsm2.conf"
             )
 endif (softhsm_lib)
 
