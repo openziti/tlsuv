@@ -925,6 +925,11 @@ static void cert_free(tlsuv_certificate_t cert) {
 
 static X509 *find_leaf_cert(X509_STORE *store) {
     STACK_OF(X509_OBJECT) *s = X509_STORE_get0_objects(store);
+    // nothing to choose from: a lone cert is the one, even if it is self-signed (looks like a CA)
+    if (sk_X509_OBJECT_num(s) == 1) {
+        return X509_OBJECT_get0_X509(sk_X509_OBJECT_value(s, 0));
+    }
+
     for (int i = 0; i < sk_X509_OBJECT_num(s); i++) {
         X509 *c = X509_OBJECT_get0_X509(sk_X509_OBJECT_value(s, i));
         if (X509_check_ca(c) != 0) {
