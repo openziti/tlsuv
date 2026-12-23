@@ -446,9 +446,10 @@ TEST_CASE("pkcs11_client_cert_test","[http]") {
 
         std::string keyName = "test-" + keyType;
         tlsuv_private_key_t pk;
-        int rc = tls->load_pkcs11_key(&pk, to_str(HSM_LIB), nullptr, "2222", nullptr, keyName.c_str());
+        int rc = tls->load_pkcs11_key(&pk, HSM_LIB, nullptr, "2222", nullptr, keyName.c_str());
         REQUIRE(rc == 0);
         CHECK(tls->set_own_cert(tls, pk, nullptr) == 0);
+        pk->free(pk);
 
         test.run();
 
